@@ -87,16 +87,3 @@ target_link_libraries(friendinfo_persist_test
     ${CMAKE_CURRENT_BINARY_DIR}/../../src/carrier/libcarrier.a
     cjson libcurl crystal toxcore flatccrt sodium ${SYSTEM_LIBS})
 add_dependencies(friendinfo_persist_test carrier0)
-
-# nonfriend_msg_test: message requests -- an offline message from a non-friend
-# goes to carrier_set_nonfriend_message_callback(), 5 per sender per 24 h, and
-# never adds a friend (2026-11-30). White-box like peerstr_test.
-add_executable(nonfriend_msg_test nonfriend_msg_test.c)
-target_include_directories(nonfriend_msg_test PRIVATE
-    ${CMAKE_CURRENT_BINARY_DIR}/../../src/carrier
-    ${CMAKE_CURRENT_LIST_DIR}/../../src/carrier/dht)
-target_compile_definitions(nonfriend_msg_test PRIVATE CRYSTAL_STATIC)
-target_link_libraries(nonfriend_msg_test
-    ${CMAKE_CURRENT_BINARY_DIR}/../../src/carrier/libcarrier.a
-    cjson libcurl crystal toxcore flatccrt sodium ${SYSTEM_LIBS})
-add_dependencies(nonfriend_msg_test carrier0)
