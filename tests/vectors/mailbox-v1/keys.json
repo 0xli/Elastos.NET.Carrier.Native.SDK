@@ -1,0 +1,29 @@
+{
+  "note": "TEST KEYS ONLY. secret = clamp(SHA-256(\"mailbox-v1 test key <name>\")); XEdDSA randomness = SHA-512(\"mailbox-v1 random <label>\")",
+  "keys": [
+    {
+      "name": "owner",
+      "secret_hex": "e02012cc3f32ab5943aa6c64308c4163b893b7bea9e28c092a5428cdb2a8a942",
+      "public_hex": "219f8d02f422f576553321b8613a7f9376d2a0468748c799b05a016f5806e962",
+      "userid": "3GFZaB7oNKEhNsMC3YJZFLHg9VoqG6J2DtkqtuVFBox5"
+    },
+    {
+      "name": "holder",
+      "secret_hex": "e09ed11040a9f64ec2c7e820e154e6f2b47aee97b1f46e645844471415c4ab4a",
+      "public_hex": "714c668df76c3536883144b7147f4df7d9cf9aefe203f49bfa03c5a0597e2b76",
+      "userid": "8dGe4MaCzVxfYE58AHU64ogjCvFEgANWY4euXsH6eMJu"
+    },
+    {
+      "name": "stranger",
+      "secret_hex": "88dd61b1a83f20157c81e6d0227165c1ef1f0d4f1ffd1706dcde6f14554a7e4e",
+      "public_hex": "ac73f22123023c28da3f629d66105e7be187c78c1ebd0263c7e38c8f5f53e00a",
+      "userid": "CcBfh59MTkn8jEKbMLeaHajkiWUX5RsNKec2qAau7RGu"
+    },
+    {
+      "name": "express-node",
+      "secret_hex": "b851e7ee3cc93fe317da506fb405439b628912729b21c938b6b7566841c5a271",
+      "public_hex": "6e04e41fdca681e50046b6ab4d777e57b9a8c1c9f95223a9c9360c9e6cfead34",
+      "userid": "8QUB1DPATXctQm2NTAz398h5BJe3ixsQqgpgrNUupwwh"
+    }
+  ]
+}

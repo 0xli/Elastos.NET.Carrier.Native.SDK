@@ -163,6 +163,15 @@ extern "C" {
  */
 #define CARRIER_AGENTNET_PROTO_VERSION      1
 #define CARRIER_AGENTNET_PROTO_VERSION_APP_ACK 2
+/**
+ * Version 3: 2 plus mailbox permits (spec mailbox-permits v1.1). The SDK
+ * holds and issues permits by itself, so it advertises 3 whenever the app
+ * advertises 2; an app that leaves the version at 1 (no text ACKs) stays at
+ * 1, since 3 >= 2 would make JS peers expect ACKs. A friend at 3 gets
+ * permits over the live session; every other friend gets them as an
+ * Express item.
+ */
+#define CARRIER_AGENTNET_PROTO_VERSION_MAILBOX 3
 
 /** Seconds without a transport receipt before a message is re-sent through Express. */
 #define CARRIER_RECEIPT_TIMEOUT_SECONDS     30
@@ -1140,6 +1149,18 @@ void carrier_network_changed(Carrier *carrier);
 CARRIER_API
 int carrier_express_pull_now(Carrier *carrier);
 
+/**
+ * \~English
+ * Mailbox registry base URL (spec mailbox-permits v1.1): where this node
+ * keeps its signed snapshot (GET/PUT <url>/r/<userid>). The default is
+ * "https://registry.beagle.chat"; NULL or "" turns registry I/O off (permits
+ * are still issued and held). Call after carrier_new(), before carrier_run().
+ *
+ * @return 0, or -1 with ERROR_INVALID_ARGS (NULL carrier, or not an http(s) URL).
+ */
+CARRIER_API
+int carrier_set_mailbox_registry(Carrier *carrier, const char *url);
+
 CARRIER_API
 int carrier_send_friend_message_live(Carrier *carrier, const char *to,
                                      const void *message, size_t len);
@@ -1624,6 +1645,27 @@ int carrier_accept_friend(Carrier *carrier, const char *userid);
  */
 CARRIER_API
 int carrier_remove_friend(Carrier *carrier, const char *userid);
+
+/**
+ * \~English
+ * Flags for carrier_remove_friend_ex(). Reserved for a later version (the
+ * removed-you notice, which would be sent unless SILENT is given); in this
+ * version both 0 and CARRIER_REMOVE_FRIEND_SILENT remove silently.
+ */
+#define CARRIER_REMOVE_FRIEND_SILENT            0x1u
+
+/**
+ * \~English
+ * carrier_remove_friend() with flags (see CARRIER_REMOVE_FRIEND_SILENT).
+ * Unknown flags are refused with ERROR_INVALID_ARGS.
+ *
+ * Like carrier_remove_friend(), it also raises the mailbox floor for the
+ * removed user in this node's registry snapshot (spec mailbox-permits v1.1),
+ * so Express refuses their offline messages from then on, with
+ * ERROR_NOT_FRIEND on their side. The registry update is queued and retried.
+ */
+CARRIER_API
+int carrier_remove_friend_ex(Carrier *carrier, const char *userid, uint32_t flags);
 
 /******************************************************************************
  * Application transactions between friends
@@ -2287,6 +2329,14 @@ int carrier_get_groups(Carrier *carrier, CarrierIterateGroupCallback *callback,
  * Bad flat buffer.
  */
 #define ERROR_BAD_FLATBUFFER                       0x23
+
+/**
+ * \~English
+ * The recipient's Express mailbox refused the message: the recipient removed
+ * this node as a friend (an authenticated 403 from the Express node). The
+ * message was not stored on any node. Never retried on another node.
+ */
+#define ERROR_NOT_FRIEND                           0x24
 
 /**
  * \~English

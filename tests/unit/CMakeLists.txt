@@ -87,3 +87,29 @@ target_link_libraries(friendinfo_persist_test
     ${CMAKE_CURRENT_BINARY_DIR}/../../src/carrier/libcarrier.a
     cjson libcurl crystal toxcore flatccrt sodium ${SYSTEM_LIBS})
 add_dependencies(friendinfo_persist_test carrier0)
+
+# mailbox_test: mailbox permits v1.1 without a network -- floor key, permit
+# bytes and check, issue/hold/floor rules, NF1 403 body, restart (2026-11-30).
+# White-box: compiles carrier.c and mailbox.c in.
+add_executable(mailbox_test mailbox_test.c)
+target_include_directories(mailbox_test PRIVATE
+    ${CMAKE_CURRENT_BINARY_DIR}/../../src/carrier
+    ${CMAKE_CURRENT_LIST_DIR}/../../src/carrier/dht)
+target_compile_definitions(mailbox_test PRIVATE CRYSTAL_STATIC)
+target_link_libraries(mailbox_test
+    ${CMAKE_CURRENT_BINARY_DIR}/../../src/carrier/libcarrier.a
+    cjson libcurl crystal toxcore flatccrt sodium ${SYSTEM_LIBS})
+add_dependencies(mailbox_test carrier0)
+
+# mailbox_vectors_test: the shared mailbox v1 vectors (decent-hq
+# docs/vectors/mailbox-v1, copied to tests/vectors/mailbox-v1; test keys only).
+add_executable(mailbox_vectors_test mailbox_vectors_test.c)
+target_include_directories(mailbox_vectors_test PRIVATE
+    ${CMAKE_CURRENT_BINARY_DIR}/../../src/carrier
+    ${CMAKE_CURRENT_LIST_DIR}/../../src/carrier/dht)
+target_compile_definitions(mailbox_vectors_test PRIVATE CRYSTAL_STATIC
+    MAILBOX_VECTORS_DIR="${CMAKE_CURRENT_LIST_DIR}/../vectors/mailbox-v1")
+target_link_libraries(mailbox_vectors_test
+    ${CMAKE_CURRENT_BINARY_DIR}/../../src/carrier/libcarrier.a
+    cjson libcurl crystal toxcore flatccrt sodium ${SYSTEM_LIBS})
+add_dependencies(mailbox_vectors_test carrier0)

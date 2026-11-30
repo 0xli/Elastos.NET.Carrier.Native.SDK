@@ -82,6 +82,7 @@
 #include "packet.h"
 #include "dht.h"
 #include "express.h"
+#include "mailbox.h"
 #include "xeddsa.h"
 #if defined(__APPLE__)
 #include <TargetConditionals.h>
@@ -255,10 +256,22 @@ static const char *default_platform(void)
 }
 
 /* AgentNet: client metadata + profile extension on an outgoing userinfo. */
+/* What goes on the wire: the app's version, at least the SDK's; and 3
+ * (mailbox permits, held by the SDK) when the app answers text ACKs (2). */
+static int advertised_proto_version(Carrier *w)
+{
+    int v = w->me_client.proto_version;
+
+    if (v < CARRIER_AGENTNET_PROTO_VERSION)
+        v = CARRIER_AGENTNET_PROTO_VERSION;
+    if (v >= CARRIER_AGENTNET_PROTO_VERSION_APP_ACK && v < CARRIER_AGENTNET_PROTO_VERSION_MAILBOX)
+        v = CARRIER_AGENTNET_PROTO_VERSION_MAILBOX;
+    return v;
+}
+
 static void apply_self_ext_to_packet(Carrier *w, Packet *cp)
 {
-    packet_set_proto_version(cp, w->me_client.proto_version >= CARRIER_AGENTNET_PROTO_VERSION
-                                 ? w->me_client.proto_version : CARRIER_AGENTNET_PROTO_VERSION);
+    packet_set_proto_version(cp, advertised_proto_version(w));
     packet_set_platform(cp, *w->me_client.platform ? w->me_client.platform
                                                    : default_platform());
     packet_set_os_version(cp, w->me_client.os_version);
@@ -1281,6 +1294,11 @@ static void carrier_destroy(void *argv)
 {
     Carrier *w = (Carrier *)argv;
 
+    if (w->mailbox) {
+        mailbox_destroy(w->mailbox);
+        w->mailbox = NULL;
+    }
+
     pthread_mutex_destroy(&w->freq_ext_lock);
 
     if (w->pref.data_location)
@@ -1595,6 +1613,10 @@ Carrier *carrier_new(const CarrierOptions *opts, CarrierCallbacks *callbacks,
         }
     }
 
+    w->mailbox = mailbox_create(w, w->pref.data_location);
+    if (!w->mailbox)
+        vlogE("Carrier: mailbox permits unavailable (out of memory or bad userid)");
+
     apply_extra_data(w, data.extra_savedata, data.extra_savedata_len);
     free_persistence_data(&data);
 
@@ -1621,6 +1643,8 @@ void carrier_kill(Carrier *w)
 
     if (w->connector)
         express_connector_kill(w->connector);
+
+    mailbox_stop(w->mailbox);
 
     if (w->running) {
         w->quit = 1;
@@ -1779,6 +1803,8 @@ static void notify_connection_cb(bool connected, void *context)
         express_enqueue_pull_messages(w->connector);
 }
 
+static void permit_on_friend_seen(Carrier *w, const char *userid);
+
 static
 void notify_friend_description_cb(uint32_t friend_number, const uint8_t *descr,
                                   size_t length, void *context)
@@ -1805,8 +1831,19 @@ void notify_friend_description_cb(uint32_t friend_number, const uint8_t *descr,
         return;
     }
 
-    unpack_user_descr(descr, length, &fi->info.user_info, &changed,
-                      &fi->client, &fi->ext);
+    {
+        int old_proto = fi->client.proto_version;
+
+        unpack_user_descr(descr, length, &fi->info.user_info, &changed,
+                          &fi->client, &fi->ext);
+        if (fi->client.proto_version != old_proto &&
+            fi->client.proto_version >= CARRIER_AGENTNET_PROTO_VERSION_MAILBOX &&
+            fi->info.status == CarrierConnectionStatus_Connected) {
+            char userid[CARRIER_MAX_ID_LEN + 1];
+            strcpy(userid, fi->info.user_info.userid);
+            permit_on_friend_seen(w, userid);
+        }
+    }
     if (!changed) {
         deref(fi);
         return;
@@ -1825,6 +1862,118 @@ static void parse_address(const char *addr, char **uid, char **ext);
 static int send_express_message(Carrier *w, const char *userid,
                                 uint32_t msgid, const void *msg, size_t len,
                                 const char *ext_name);
+/* ------------------------------------------------------------------ *
+ * Mailbox permits (spec mailbox-permits v1.1), carrier-thread side.     *
+ * ------------------------------------------------------------------ */
+
+static uint8_t *encode_permit_packet(const uint8_t permit[MAILBOX_PERMIT_LEN], size_t *len)
+{
+    Packet *cp;
+    uint8_t *data;
+
+    cp = packet_create(PACKET_TYPE_MAILBOX_PERMIT, NULL);
+    if (!cp)
+        return NULL;
+    packet_set_raw_data(cp, permit, MAILBOX_PERMIT_LEN);
+    data = packet_encode(cp, len);
+    packet_free(cp);
+    return data;
+}
+
+/* Online to a friend that holds permits (proto >= 3) and is connected; else,
+ * once per issue, as an Express item (old clients drop the unknown type). */
+static void deliver_permit(Carrier *w, const char *userid,
+                           const uint8_t permit[MAILBOX_PERMIT_LEN])
+{
+    uint32_t friend_number;
+    FriendInfo *fi = NULL;
+    bool online = false;
+    uint8_t *data;
+    size_t len;
+    int rc;
+
+    if (get_friend_number(w, userid, &friend_number) == 0 && friend_number != UINT32_MAX)
+        fi = friends_get(w->friends, friend_number);
+    if (fi) {
+        online = fi->info.status == CarrierConnectionStatus_Connected &&
+                 fi->client.proto_version >= CARRIER_AGENTNET_PROTO_VERSION_MAILBOX;
+        deref(fi);
+    }
+
+    data = encode_permit_packet(permit, &len);
+    if (!data)
+        return;
+
+    if (online) {
+        rc = dht_friend_message(&w->dht, friend_number, data, len, 0);
+        if (rc == 0) {
+            vlogD("Carrier: permit sent to %s over the session", userid);
+            free(data);
+            return;
+        }
+    }
+
+    if (w->connector && !mailbox_offline_sent(w->mailbox, userid)) {
+        rc = express_enqueue_post_message_with_receipt(w->connector, userid, data, len, 0);
+        if (rc == 0) {
+            mailbox_mark_offline_sent(w->mailbox, userid);
+            vlogD("Carrier: permit for %s queued as an Express item", userid);
+        }
+    }
+    free(data);
+}
+
+static void issue_and_deliver_permit(Carrier *w, const char *userid)
+{
+    uint8_t permit[MAILBOX_PERMIT_LEN];
+
+    if (w->mailbox && mailbox_issue(w->mailbox, userid, permit) == 0)
+        deliver_permit(w, userid, permit);
+}
+
+/* A friend connected, or its client info changed: issue the permit if it has
+ * none yet (add-and-connect), and give a capable friend the current one over
+ * the session (cheap, idempotent at the holder). */
+static void permit_on_friend_seen(Carrier *w, const char *userid)
+{
+    uint8_t permit[MAILBOX_PERMIT_LEN];
+
+    if (!w->mailbox)
+        return;
+    if (!mailbox_get_issued(w->mailbox, userid, permit))
+        issue_and_deliver_permit(w, userid);
+    else
+        deliver_permit(w, userid, permit);
+}
+
+static bool issue_all_iterate_cb(const CarrierFriendInfo *info, void *context)
+{
+    Carrier *w = (Carrier *)context;
+    uint8_t permit[MAILBOX_PERMIT_LEN];
+
+    if (info && !mailbox_get_issued(w->mailbox, info->user_info.userid, permit))
+        issue_and_deliver_permit(w, info->user_info.userid);
+    return true;
+}
+
+/* First run of a new client: permits to every current friend. */
+static void do_mailbox(Carrier *w)
+{
+    if (w->mailbox && mailbox_take_issue_all(w->mailbox)) {
+        vlogI("Carrier: first run with mailbox permits: issuing to every friend");
+        carrier_get_friends(w, issue_all_iterate_cb, w);
+    }
+}
+
+static void handle_permit_packet(Carrier *w, const char *from, Packet *cp)
+{
+    const void *data = packet_get_raw_data(cp);
+    size_t len = packet_get_raw_data_length(cp);
+
+    if (w->mailbox)
+        mailbox_store_held(w->mailbox, from, data, len);
+}
+
 static void notify_friend_connection(Carrier *w, const char *friendid,
                                      CarrierConnectionStatus status)
 {
@@ -1836,8 +1985,10 @@ static void notify_friend_connection(Carrier *w, const char *friendid,
     if (w->callbacks.friend_connection)
         w->callbacks.friend_connection(w, friendid, status, w->context);
 
-    if (status == CarrierConnectionStatus_Connected)
+    if (status == CarrierConnectionStatus_Connected) {
+        permit_on_friend_seen(w, friendid);
         return;
+    }
 
 redo_check:
     unconfirmed_iterate(w->unconfirmed, &it);
@@ -2835,6 +2986,16 @@ void notify_friend_message_cb(uint32_t friend_number, const uint8_t *message,
     case PACKET_TYPE_BULKMSG:
         handle_friend_bulkmsg(w, friend_number, cp);
         break;
+    case PACKET_TYPE_MAILBOX_PERMIT: {
+        FriendInfo *fi = friends_get(w->friends, friend_number);
+        if (fi) {
+            char from[CARRIER_MAX_ID_LEN + 1];
+            strcpy(from, fi->info.user_info.userid);
+            deref(fi);
+            handle_permit_packet(w, from, cp);
+        }
+        break;
+    }
     default:
         vlogE("Carrier: Unknown DHT message, dropped.");
         break;
@@ -3121,6 +3282,7 @@ int carrier_run(Carrier *w, int interval)
     notify_friends(w);
 
     w->running = 1;
+    mailbox_start(w->mailbox);
 
     connect_to_bootstraps(w);
     w->net_connected = false;
@@ -3154,6 +3316,7 @@ int carrier_run(Carrier *w, int interval)
         do_express_expire(w);
         do_unconfirmed_expire(w);
         do_persistence_expire(w);
+        do_mailbox(w);
 
         if (idle_interval > 0)
             notify_idle(w);
@@ -3876,6 +4039,11 @@ int carrier_add_friend(Carrier *w, const char *address, const char *hello)
 
     notify_friend_changed(w, &fi->info, handle_add_friend_cb);
 
+    // Mailbox permits: rule 2 for a removed user added again; the permit
+    // itself goes out when the friend first connects (add-and-connect).
+    if (w->mailbox)
+        mailbox_on_readded(w->mailbox, fi->info.user_info.userid, 0);
+
     deref(fi);
 
     return 0;
@@ -3944,16 +4112,29 @@ int carrier_accept_friend(Carrier *w, const char *userid)
     if (w->connector)
         express_enqueue_hold_release(w->connector);
 
+    // Mailbox permits: a removed user accepted again loses its floor unless
+    // it is known to hold permits (rule 2; a new friend's proto is not known
+    // yet, so 0); then it gets a permit (issued > any floor in any case).
+    if (w->mailbox) {
+        mailbox_on_readded(w->mailbox, userid, 0);
+        issue_and_deliver_permit(w, userid);
+    }
+
     return 0;
 }
 
 int carrier_remove_friend(Carrier *w, const char *friendid)
 {
+    return carrier_remove_friend_ex(w, friendid, 0);
+}
+
+int carrier_remove_friend_ex(Carrier *w, const char *friendid, uint32_t flags)
+{
     uint32_t friend_number;
     FriendInfo *fi;
     int rc;
 
-    if (!w || !friendid || !*friendid) {
+    if (!w || !friendid || !*friendid || (flags & ~CARRIER_REMOVE_FRIEND_SILENT)) {
         carrier_set_error(CARRIER_GENERAL_ERROR(ERROR_INVALID_ARGS));
         return -1;
     }
@@ -3982,9 +4163,23 @@ int carrier_remove_friend(Carrier *w, const char *friendid)
 
     dht_friend_delete(&w->dht, friend_number);
 
+    // Mailbox floor for the removed user, PUT to the registry (queued and
+    // retried). No removed-you notice in v1.1, whatever the flags.
+    if (w->mailbox)
+        mailbox_on_removed(w->mailbox, friendid);
+
     notify_friend_changed(w, &fi->info, handle_remove_friend_cb);
     deref(fi);
 
+    return 0;
+}
+
+int carrier_set_mailbox_registry(Carrier *w, const char *url)
+{
+    if (!w || !w->mailbox || mailbox_set_registry_url(w->mailbox, url) < 0) {
+        carrier_set_error(CARRIER_GENERAL_ERROR(ERROR_INVALID_ARGS));
+        return -1;
+    }
     return 0;
 }
 
@@ -4253,6 +4448,12 @@ static void handle_offline_friend_message_cb(EventBase *base, Carrier *w)
         return;
     }
 
+    if (packet_get_type(cp) == PACKET_TYPE_MAILBOX_PERMIT) {
+        handle_permit_packet(w, event->from, cp);
+        packet_free(cp);
+        return;
+    }
+
     if (packet_get_type(cp) != PACKET_TYPE_MESSAGE) {
         packet_free(cp);
         vlogE("Carrier: Invalid offline message type, dropped");
@@ -4350,8 +4551,12 @@ static void handle_offline_message_receipt_cb(EventBase *base, Carrier *w)
 
     if(event->errcode == 0)
         state = CarrierReceipt_Offline;
-    else
+    else {
         state = CarrierReceipt_Error;
+        /* As documented on CarrierReceipt_Error: the callback can read the
+         * reason with carrier_get_error(), e.g. ERROR_NOT_FRIEND. */
+        carrier_set_error(event->errcode);
+    }
 
     if (item->callback)
         item->callback(item->msgid, state, item->context);

@@ -216,3 +216,28 @@ read), the NEW reader against an old 3-field request (fields come back NULL), th
 cap with the drop-URL-first rule, and the real receive path (`carrier_notify_friend_request`) into
 the callback and the getter. Run it like `identity_test`:
 `DYLD_LIBRARY_PATH=src/carrier:intermediates/lib tests/unit/friendreq_test`.
+
+## 5. Mailbox permits + registry v1.1 (2026-11-30)
+
+Spec and shared vectors: decent-hq `docs/spec-mailbox-permits-v1.md`, `docs/vectors/mailbox-v1/` (copied to
+`tests/vectors/mailbox-v1/`, test keys only). This SDK implements piece E:
+
+| what | where |
+|---|---|
+| Packet `MAILBOX_PERMIT` = 37, friendmsg body, `msg` = the 140 permit bytes | `packet.h`, every `PACKET_TYPE_MESSAGE` case in `packet.c` |
+| Permit `"BMP1"\|owner\|holder\|issued_ms BE\|XEdDSA(owner, bytes 0..75)`; issued = max(now, floor+1) | `mailbox.c` `mailbox_issue` |
+| Issue on accept; on first connection after an add; on a new client's first run to every friend | `carrier.c` `carrier_accept_friend`, `permit_on_friend_seen`, `do_mailbox` |
+| Deliver online only to a connected friend advertising proto ≥ 3; otherwise once per issue as an Express item | `carrier.c` `deliver_permit` |
+| Hold received permits per owner (verified, newer only), in `<data>/mailbox.json` | `mailbox_store_held` |
+| `X-Mailbox-Permit: base58(permit)` on every offline-message POST (not on friend requests) | `express.c` `http_do` |
+| 403 whose body opens as NF1 for our `to` and the SHA-256 of the exact body posted: stop (no next node), receipt `CarrierReceipt_Error` with `carrier_get_error()` = `ERROR_NOT_FRIEND` (0x24); any other 403 is an ordinary failure | `express.c` `http_do`, `postmsg_runner` |
+| Registry: first run GET `<url>/r/<userid>`, then PUT the snapshot (policy legacy) with `X-Registry-Sig: base58(XEdDSA("BRG1"\|body))`; 409 → merge (floors max, local deletions kept) and PUT the next version; retries 15 s doubling to 1 h | `mailbox.c` `registry_sync` |
+| `carrier_remove_friend[_ex]`: floor = max(now, floor+1) for the removed user, PUT queued; `CARRIER_REMOVE_FRIEND_SILENT` reserved | `carrier.c`, `mailbox_on_removed` |
+| Rule 2: re-adding (accept or add) a removed user deletes its floor unless it is known to hold permits (proto ≥ 3); at accept/add time a peer's proto is not known yet, so in practice the floor goes | `mailbox_on_readded` |
+| Proto version 3 advertised when the app advertises 2 (text ACKs); an app at 1 stays at 1 | `advertised_proto_version` |
+| Registry URL: `carrier_set_mailbox_registry()`, default `https://registry.beagle.chat`, `""` = off | `carrier.h` |
+
+A snapshot served by the registry is only adopted if its signature verifies with our own key and it passes the v1
+limits (`mailbox_snapshot_body_valid`). Tests: `tests/unit/mailbox_test` (46), `tests/unit/mailbox_vectors_test`
+(37, the shared vectors), `tests/express-multinode/run_mailbox_test.py` (22, real Express node + fake registry + fake
+403 nodes).

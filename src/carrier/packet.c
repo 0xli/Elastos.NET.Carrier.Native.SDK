@@ -155,6 +155,7 @@ Packet *packet_create(uint8_t type, const char *ext_name)
         len = sizeof(struct PacketFriendReq);
         break;
     case PACKET_TYPE_MESSAGE:
+    case PACKET_TYPE_MAILBOX_PERMIT:
         len = sizeof(struct PacketFriendMsg);
         break;
     case PACKET_TYPE_INVITE_REQUEST:
@@ -551,6 +552,7 @@ const void *packet_get_raw_data(Packet *cp)
 
     switch(cp->type) {
     case PACKET_TYPE_MESSAGE:
+    case PACKET_TYPE_MAILBOX_PERMIT:
         data = pktfmsg->msg;
         break;
     case PACKET_TYPE_INVITE_REQUEST:
@@ -580,6 +582,7 @@ size_t packet_get_raw_data_length(Packet *cp)
 
     switch(cp->type) {
     case PACKET_TYPE_MESSAGE:
+    case PACKET_TYPE_MAILBOX_PERMIT:
         len = pktfmsg->len;
         break;
     case PACKET_TYPE_INVITE_REQUEST:
@@ -879,6 +882,7 @@ void packet_set_raw_data(Packet *cp, const void *data, size_t len)
 
     switch(cp->type) {
     case PACKET_TYPE_MESSAGE:
+    case PACKET_TYPE_MAILBOX_PERMIT:
         pktfmsg->msg = data;
         pktfmsg->len = len;
         break;
@@ -1032,6 +1036,7 @@ uint8_t *packet_encode(Packet *cp, size_t *encoded_len)
         break;
 
     case PACKET_TYPE_MESSAGE:
+    case PACKET_TYPE_MAILBOX_PERMIT:
         carrier_friendmsg_start(&builder);
         if (cp->ext) {
             str = flatcc_builder_create_string_str(&builder, cp->ext);
@@ -1115,6 +1120,7 @@ uint8_t *packet_encode(Packet *cp, size_t *encoded_len)
         body = carrier_anybody_as_friendreq(ref);
         break;
     case PACKET_TYPE_MESSAGE:
+    case PACKET_TYPE_MAILBOX_PERMIT:
         body = carrier_anybody_as_friendmsg(ref);
         break;
     case PACKET_TYPE_INVITE_REQUEST:
@@ -1193,6 +1199,7 @@ Packet *packet_decode(const uint8_t *data, size_t len)
     case PACKET_TYPE_USERINFO:
     case PACKET_TYPE_FRIEND_REQUEST:
     case PACKET_TYPE_MESSAGE:
+    case PACKET_TYPE_MAILBOX_PERMIT:
     case PACKET_TYPE_INVITE_REQUEST:
     case PACKET_TYPE_INVITE_RESPONSE:
     case PACKET_TYPE_BULKMSG:
@@ -1257,6 +1264,7 @@ Packet *packet_decode(const uint8_t *data, size_t len)
         break;
 
     case PACKET_TYPE_MESSAGE:
+    case PACKET_TYPE_MAILBOX_PERMIT:
         tblfmsg = carrier_packet_body(packet);
         pktfmsg->msg = vec = carrier_friendmsg_msg(tblfmsg);
         pktfmsg->len = flatbuffers_uint8_vec_len(vec);
