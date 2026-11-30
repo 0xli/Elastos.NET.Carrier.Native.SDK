@@ -50,7 +50,8 @@ struct Mailbox {
     bool first_run_done;
     cJSON *policy;              // object, sent verbatim inside the snapshot
     cJSON *floors;              // { keyhex: floor_ms }
-    cJSON *deleted;             // [ keyhex ] floors deleted since the last good PUT
+    cJSON *ops;                 // [ {op:"floor",key,ms} | {op:"delete",key} ]: this
+                                // install's floor changes not yet in a good PUT
     cJSON *issued;              // { holder_userid: { "permit": b58, "offline": bool } }
     cJSON *held;                // { owner_userid: b58 }
 
@@ -308,7 +309,7 @@ static void load(Mailbox *m)
         m->policy = default_policy();
     }
     m->floors  = obj_or_new(root, "floors", false);
-    m->deleted = obj_or_new(root, "deleted", true);
+    m->ops     = obj_or_new(root, "ops", true);
     m->issued  = obj_or_new(root, "issued", false);
     m->held    = obj_or_new(root, "held", false);
     cJSON_Delete(root);
@@ -330,7 +331,7 @@ static void save(Mailbox *m)
     cJSON_AddBoolToObject(root, "first_run_done", m->first_run_done);
     cJSON_AddItemReferenceToObject(root, "policy", m->policy);
     cJSON_AddItemReferenceToObject(root, "floors", m->floors);
-    cJSON_AddItemReferenceToObject(root, "deleted", m->deleted);
+    cJSON_AddItemReferenceToObject(root, "ops", m->ops);
     cJSON_AddItemReferenceToObject(root, "issued", m->issued);
     cJSON_AddItemReferenceToObject(root, "held", m->held);
     text = cJSON_PrintUnformatted(root);
@@ -377,25 +378,62 @@ static char *snapshot_body(Mailbox *m, double version)
     return text;
 }
 
-static bool is_deleted(Mailbox *m, const char *key)
+/* Caller holds the lock. Record a local floor change for the next PUT. */
+static void push_op(Mailbox *m, const char *op, const char *key, double ms)
 {
-    cJSON *it;
-    cJSON_ArrayForEach(it, m->deleted)
-        if (cJSON_IsString(it) && strcmp(it->valuestring, key) == 0)
-            return true;
-    return false;
+    cJSON *o = cJSON_CreateObject();
+
+    cJSON_AddStringToObject(o, "op", op);
+    cJSON_AddStringToObject(o, "key", key);
+    if (ms > 0)
+        cJSON_AddNumberToObject(o, "ms", ms);
+    cJSON_AddItemToArray(m->ops, o);
 }
 
-/* Caller holds the lock. Take a snapshot the registry holds (a GET, or the
- * body of a 409): its version and policy, and every floor, keeping the
- * higher of two, except floors deleted locally (rule 2). Returns true if the
- * local snapshot now differs from the registry's. */
+/* Apply this install's pending ops, in order, onto a floors object. */
+static void apply_ops(Mailbox *m, cJSON *floors)
+{
+    cJSON *op;
+
+    cJSON_ArrayForEach(op, m->ops) {
+        cJSON *kind = cJSON_GetObjectItem(op, "op");
+        cJSON *key = cJSON_GetObjectItem(op, "key");
+        cJSON *ms = cJSON_GetObjectItem(op, "ms");
+        cJSON *cur;
+
+        if (!cJSON_IsString(kind) || !cJSON_IsString(key))
+            continue;
+        cur = cJSON_GetObjectItem(floors, key->valuestring);
+        if (strcmp(kind->valuestring, "delete") == 0) {
+            cJSON_DeleteItemFromObject(floors, key->valuestring);
+        } else if (strcmp(kind->valuestring, "floor") == 0 && cJSON_IsNumber(ms)) {
+            if (!cur)
+                cJSON_AddNumberToObject(floors, key->valuestring, ms->valuedouble);
+            else if (cur->valuedouble < ms->valuedouble)
+                cJSON_SetNumberValue(cur, ms->valuedouble);
+        }
+    }
+}
+
+/* Drop the first n ops (the ones a good PUT carried). */
+static void drop_ops(Mailbox *m, int n)
+{
+    while (n-- > 0 && cJSON_GetArraySize(m->ops) > 0)
+        cJSON_DeleteItemFromArray(m->ops, 0);
+}
+
+/* Caller holds the lock. Adopt a snapshot the registry holds (a GET, or the
+ * body of a 409) as the base: its version, policy and floors. Then apply
+ * only this install's pending ops on top, as the JS peer does. A floor that
+ * is local but neither in the registry's copy nor in a pending op was
+ * deleted by another install (rule 2) and stays deleted. Returns true if the
+ * result differs from the registry's copy (a PUT is due). */
 static bool merge_remote(Mailbox *m, cJSON *remote)
 {
     cJSON *version = cJSON_GetObjectItem(remote, "version");
     cJSON *policy = cJSON_GetObjectItem(remote, "policy");
     cJSON *floors = cJSON_GetObjectItem(remote, "floors");
-    cJSON *it;
+    cJSON *base, *it;
     bool differs = false;
 
     if (cJSON_IsNumber(version) && version->valuedouble > m->version)
@@ -406,28 +444,28 @@ static bool merge_remote(Mailbox *m, cJSON *remote)
         m->policy = cJSON_Duplicate(policy, 1);
     }
 
+    base = cJSON_CreateObject();
     if (cJSON_IsObject(floors)) {
-        cJSON_ArrayForEach(it, floors) {
-            cJSON *mine;
-            if (!cJSON_IsNumber(it) || !it->string)
-                continue;
-            if (is_deleted(m, it->string)) {
-                differs = true;
-                continue;
-            }
-            mine = cJSON_GetObjectItem(m->floors, it->string);
-            if (!mine)
-                cJSON_AddNumberToObject(m->floors, it->string, it->valuedouble);
-            else if (mine->valuedouble < it->valuedouble)
-                cJSON_SetNumberValue(mine, it->valuedouble);
-        }
+        cJSON_ArrayForEach(it, floors)
+            if (cJSON_IsNumber(it) && it->string)
+                cJSON_AddNumberToObject(base, it->string, it->valuedouble);
     }
+    apply_ops(m, base);
 
-    cJSON_ArrayForEach(it, m->floors) {
+    /* differs: any key added, removed or changed against the registry's copy */
+    cJSON_ArrayForEach(it, base) {
         cJSON *theirs = cJSON_IsObject(floors) ? cJSON_GetObjectItem(floors, it->string) : NULL;
-        if (!theirs || !cJSON_IsNumber(theirs) || theirs->valuedouble < it->valuedouble)
+        if (!cJSON_IsNumber(theirs) || theirs->valuedouble != it->valuedouble)
             differs = true;
     }
+    if (cJSON_IsObject(floors)) {
+        cJSON_ArrayForEach(it, floors)
+            if (cJSON_IsNumber(it) && it->string && !cJSON_GetObjectItem(base, it->string))
+                differs = true;
+    }
+
+    cJSON_Delete(m->floors);
+    m->floors = base;
     return differs;
 }
 
@@ -580,8 +618,7 @@ static int registry_sync(Mailbox *m)
             }
             pthread_mutex_lock(&m->lock);
             m->registered = true;
-            if (merge_remote(m, remote))
-                m->dirty = true;
+            m->dirty = merge_remote(m, remote);
             m->generation++;
             save(m);
             pthread_mutex_unlock(&m->lock);
@@ -609,6 +646,7 @@ static int registry_sync(Mailbox *m)
         size_t snap_len;
         double version;
         unsigned gen;
+        int nops;
 
         pthread_mutex_lock(&m->lock);
         if (!m->dirty) {
@@ -620,6 +658,7 @@ static int registry_sync(Mailbox *m)
                   cJSON_GetArraySize(m->floors), MAILBOX_SNAPSHOT_MAX_FLOORS);
         version = m->version + 1;
         gen = m->generation;
+        nops = cJSON_GetArraySize(m->ops);
         snap = snapshot_body(m, version);
         pthread_mutex_unlock(&m->lock);
         if (!snap)
@@ -649,11 +688,9 @@ static int registry_sync(Mailbox *m)
             m->registered = true;
             if (version > m->version)
                 m->version = version;
-            if (m->generation == gen) {
+            drop_ops(m, nops);  // later ops (made during the PUT) stay
+            if (m->generation == gen)
                 m->dirty = false;
-                cJSON_Delete(m->deleted);
-                m->deleted = cJSON_CreateArray();
-            }
             save(m);
             pthread_mutex_unlock(&m->lock);
             free(body);
@@ -841,7 +878,7 @@ void mailbox_destroy(Mailbox *m)
 
     cJSON_Delete(m->policy);
     cJSON_Delete(m->floors);
-    cJSON_Delete(m->deleted);
+    cJSON_Delete(m->ops);
     cJSON_Delete(m->issued);
     cJSON_Delete(m->held);
     pthread_cond_destroy(&m->cond);
@@ -980,8 +1017,6 @@ void mailbox_on_removed(Mailbox *m, const char *holder)
     uint8_t hk[32];
     char key[MAILBOX_FLOOR_KEY_HEX_LEN + 1];
     double floor, now;
-    cJSON *it;
-    int i = 0;
 
     if (!m || !userid_to_key(holder, hk))
         return;
@@ -993,15 +1028,7 @@ void mailbox_on_removed(Mailbox *m, const char *holder)
         now = floor + 1;     // floors only rise
     cJSON_DeleteItemFromObject(m->floors, key);
     cJSON_AddNumberToObject(m->floors, key, now);
-
-    /* A floor set again is no longer a pending deletion. */
-    cJSON_ArrayForEach(it, m->deleted) {
-        if (cJSON_IsString(it) && strcmp(it->valuestring, key) == 0) {
-            cJSON_DeleteItemFromArray(m->deleted, i);
-            break;
-        }
-        i++;
-    }
+    push_op(m, "floor", key, now);
 
     cJSON_DeleteItemFromObject(m->issued, holder);
     m->dirty = true;
@@ -1026,8 +1053,7 @@ bool mailbox_on_readded(Mailbox *m, const char *holder, int holder_proto)
     pthread_mutex_lock(&m->lock);
     if (floor_of(m, hk, key) >= 0) {
         cJSON_DeleteItemFromObject(m->floors, key);
-        if (!is_deleted(m, key))
-            cJSON_AddItemToArray(m->deleted, cJSON_CreateString(key));
+        push_op(m, "delete", key, 0);
         m->dirty = true;
         m->generation++;
         save(m);

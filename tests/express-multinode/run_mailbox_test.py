@@ -19,8 +19,10 @@ Scenarios (R = receiver/owner, S = sender/holder):
      F2 was never tried;
   4. same with a forged 403 body: not trusted, F2 takes it, receipt offline;
   5. R removes S: PUT version 2 with floor[H(R||S)] ~ now;
-  6. a stale local version: PUT answered 409 with the stored snapshot, merged
-     (a local-only floor kept), PUT version 3;
+  6. a stale local version: PUT answered 409 with the stored snapshot; that
+     copy is the base and only our pending op goes on top (a local floor with
+     no pending op, as if another install deleted it, is not PUT back), PUT
+     version 3, pending ops cleared;
   7. R accepts S again: S's floor deleted (rule 2), PUT version 4;
   8. a restart with nothing changed sends no PUT.
 """
@@ -292,10 +294,15 @@ def main():
         check(len(snap['floors']) == 1, 'only that floor')
 
         print('\n== 6. stale local version: 409, merge, PUT version 3')
+        # A pending op of this install (floor aa..) must go on top of the
+        # registry's copy; a local floor with no op (bb.., as if another
+        # install deleted it under rule 2) must not be PUT back.
         mj = mailbox_json(r)
         mj['version'] = 1
         mj['dirty'] = True
         mj['floors']['aa' * 16] = 1700000000000
+        mj['floors']['bb' * 16] = 1600000000000
+        mj['ops'] = [{'op': 'floor', 'key': 'aa' * 16, 'ms': 1700000000000}]
         with open(os.path.join(r.data, 'mailbox.json'), 'w') as f:
             json.dump(mj, f)
         r.run('pull', [a], ['--registry', reg.url], wait=5)
@@ -304,7 +311,9 @@ def main():
         check(409 in statuses, 'the stale PUT got 409 (%s)' % statuses)
         check(snap['version'] == 3, 'then version 3 stored (%s)' % snap['version'])
         check(snap['floors'].get(key_rs) == fl and snap['floors'].get('aa' * 16) == 1700000000000,
-              'merged: S\'s floor kept, the local-only floor added')
+              'merged: the registry\'s floor for S kept, our pending op on top')
+        check('bb' * 16 not in snap['floors'], 'a local floor with no pending op is not PUT back')
+        check(mailbox_json(r).get('ops') == [], 'the good PUT cleared the pending ops')
 
         print('\n== 7. R accepts S again: floor deleted (rule 2), version 4')
         r.run('pull', [a], ['--friend', s.userid, '--registry', reg.url], wait=5)

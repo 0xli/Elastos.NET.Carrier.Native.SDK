@@ -37,6 +37,11 @@ typedef struct FriendInfo {
     /* AgentNet: what the friend's client advertised in its userinfo. */
     CarrierClientInfo client;
     CarrierProfileExt ext;
+    /* The proto version in the userinfo received during the current session,
+     * 0 until it arrives and again after a disconnect. client.proto_version
+     * is the saved value and may be stale (the friend may have downgraded),
+     * so anything sent online by capability (packet 37) checks this one. */
+    int session_proto;
 } FriendInfo;
 
 static

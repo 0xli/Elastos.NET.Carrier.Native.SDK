@@ -1805,6 +1805,17 @@ static void notify_connection_cb(bool connected, void *context)
 
 static void permit_on_friend_seen(Carrier *w, const char *userid);
 
+/* Packet 37 goes over the session only to a friend whose userinfo in THIS
+ * session said proto >= 3. Never the saved proto: a friend that went back to
+ * an old client would read the packet as chat text. */
+static unsigned permit_online_tries;   // packet-37 session sends tried (tests read it)
+
+static bool friend_takes_permit_online(const FriendInfo *fi)
+{
+    return fi->info.status == CarrierConnectionStatus_Connected &&
+           fi->session_proto >= CARRIER_AGENTNET_PROTO_VERSION_MAILBOX;
+}
+
 static
 void notify_friend_description_cb(uint32_t friend_number, const uint8_t *descr,
                                   size_t length, void *context)
@@ -1832,13 +1843,13 @@ void notify_friend_description_cb(uint32_t friend_number, const uint8_t *descr,
     }
 
     {
-        int old_proto = fi->client.proto_version;
+        int was = fi->session_proto;
 
-        unpack_user_descr(descr, length, &fi->info.user_info, &changed,
-                          &fi->client, &fi->ext);
-        if (fi->client.proto_version != old_proto &&
-            fi->client.proto_version >= CARRIER_AGENTNET_PROTO_VERSION_MAILBOX &&
-            fi->info.status == CarrierConnectionStatus_Connected) {
+        if (unpack_user_descr(descr, length, &fi->info.user_info, &changed,
+                              &fi->client, &fi->ext) == 0)
+            fi->session_proto = fi->client.proto_version;  // this session's, live
+        if (was < CARRIER_AGENTNET_PROTO_VERSION_MAILBOX &&
+            friend_takes_permit_online(fi)) {
             char userid[CARRIER_MAX_ID_LEN + 1];
             strcpy(userid, fi->info.user_info.userid);
             permit_on_friend_seen(w, userid);
@@ -1880,7 +1891,7 @@ static uint8_t *encode_permit_packet(const uint8_t permit[MAILBOX_PERMIT_LEN], s
     return data;
 }
 
-/* Online to a friend that holds permits (proto >= 3) and is connected; else,
+/* Online to a friend whose userinfo this session said proto >= 3; else,
  * once per issue, as an Express item (old clients drop the unknown type). */
 static void deliver_permit(Carrier *w, const char *userid,
                            const uint8_t permit[MAILBOX_PERMIT_LEN])
@@ -1895,8 +1906,7 @@ static void deliver_permit(Carrier *w, const char *userid,
     if (get_friend_number(w, userid, &friend_number) == 0 && friend_number != UINT32_MAX)
         fi = friends_get(w->friends, friend_number);
     if (fi) {
-        online = fi->info.status == CarrierConnectionStatus_Connected &&
-                 fi->client.proto_version >= CARRIER_AGENTNET_PROTO_VERSION_MAILBOX;
+        online = friend_takes_permit_online(fi);
         deref(fi);
     }
 
@@ -1905,6 +1915,7 @@ static void deliver_permit(Carrier *w, const char *userid,
         return;
 
     if (online) {
+        permit_online_tries++;
         rc = dht_friend_message(&w->dht, friend_number, data, len, 0);
         if (rc == 0) {
             vlogD("Carrier: permit sent to %s over the session", userid);
@@ -2083,6 +2094,8 @@ void notify_friend_connection_cb(uint32_t friend_number, bool connected,
         char friendid[CARRIER_MAX_ID_LEN + 1];
 
         fi->info.status = status;
+        if (status != CarrierConnectionStatus_Connected)
+            fi->session_proto = 0;  // the next session's userinfo sets it again
         strcpy(friendid, fi->info.user_info.userid);
 
         notify_friend_connection(w, friendid, status);

@@ -1,9 +1,9 @@
 ## Mailbox permits + registry v1.1 (2026-11-30, piece E)
 
-- Packet 37 `MAILBOX_PERMIT`; permits issued on accept / add-and-connect / first run, held per owner, sent as `X-Mailbox-Permit` on offline messages
+- Packet 37 `MAILBOX_PERMIT`; permits issued on accept / add-and-connect / first run, held per owner, sent as `X-Mailbox-Permit` on offline messages; sent over the session only after this session's userinfo says proto ≥ 3 (never the saved proto)
 - An authenticated 403 (NF1 box over our `to` and the request-body hash) stops the post on every node: receipt error, `carrier_get_error()` = `ERROR_NOT_FRIEND`
-- Registry snapshot (GET before PUT, signed, 409 merge, retried); `carrier_remove_friend` raises the floor; `carrier_remove_friend_ex(flags)`; `carrier_set_mailbox_registry()`; proto 3 advertised when the app advertises 2
-- See `docs/AGENTNET_PROTOCOL.md` section 5. Tests: `mailbox_test` (46), `mailbox_vectors_test` (37), `run_mailbox_test.py` (22)
+- Registry snapshot (GET before PUT, signed, retried; a served snapshot is the base with only this install's pending ops on top); `carrier_remove_friend` raises the floor; `carrier_remove_friend_ex(flags)`; `carrier_set_mailbox_registry()`; proto 3 advertised when the app advertises 2
+- See `docs/AGENTNET_PROTOCOL.md` section 5. Tests: `mailbox_test` (55), `mailbox_vectors_test` (37), `run_mailbox_test.py` (23)
 
 ## Requester's avatar on a friend request (2026-11-01)
 

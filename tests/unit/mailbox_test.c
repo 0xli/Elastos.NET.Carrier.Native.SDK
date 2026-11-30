@@ -14,7 +14,11 @@
  *  (g) state survives a restart (mailbox.json);
  *  (h) proto advertised: 3 when the app says 2, 1 when it says 1;
  *  (i) carrier_remove_friend_ex refuses unknown flags; packet 37 round-trips
- *      as a friendmsg body.
+ *      as a friendmsg body;
+ *  (j) packet 37 goes online only after this session's userinfo said proto
+ *      >= 3: a saved proto 3 (the friend downgraded) never counts;
+ *  (k) a registry snapshot is the base and only this install's pending ops
+ *      go on top: a floor another install deleted is not PUT back.
  * Carriers are created from fixed secrets in temp dirs and never run.
  */
 #include <stdio.h>
@@ -260,6 +264,109 @@ int main(void)
               memcmp(packet_get_raw_data(cp), permit, sizeof(permit)) == 0, "packet 37 round-trips");
         if (cp) packet_free(cp);
         free(data);
+    }
+
+    printf("(j) online permit only on this session's userinfo\n");
+    {
+        char addr[CARRIER_MAX_ADDRESS_LEN + 1];
+        uint32_t fn = UINT32_MAX;
+        FriendInfo *fi = NULL;
+        unsigned tries;
+
+        a->me_client.proto_version = 2;
+        a->is_ready = 1;   // as if connected: carrier_add_friend needs it, nothing goes out
+        CHECK(carrier_get_address(b, addr, sizeof(addr)) &&
+              carrier_add_friend(a, addr, "hi") == 0 &&
+              get_friend_number(a, b_id, &fn) == 0 && fn != UINT32_MAX &&
+              (fi = friends_get(a->friends, fn)) != NULL, "A adds B (a real friend entry)");
+        if (fi) {
+            fi->client.proto_version = 3;   // saved from an earlier session
+            tries = permit_online_tries;
+            notify_friend_connection_cb(fn, true, a);
+            CHECK(fi->info.status == CarrierConnectionStatus_Connected && fi->session_proto == 0 &&
+                  !friend_takes_permit_online(fi) && permit_online_tries == tries,
+                  "saved proto 3, connected, no userinfo yet: no online packet 37");
+            {
+                Packet *cp = packet_create(PACKET_TYPE_USERINFO, NULL);
+                uint8_t *d; size_t dl;
+                packet_set_name(cp, "b"); packet_set_descr(cp, ""); packet_set_gender(cp, "");
+                packet_set_phone(cp, ""); packet_set_email(cp, ""); packet_set_region(cp, "");
+                packet_set_platform(cp, "test"); packet_set_os_version(cp, ""); packet_set_app_version(cp, "");
+                packet_set_avatar_url(cp, ""); packet_set_url(cp, ""); packet_set_ens(cp, ""); packet_set_extra(cp, "");
+                packet_set_proto_version(cp, 2);
+                d = packet_encode(cp, &dl);
+                packet_free(cp);
+                notify_friend_description_cb(fn, d, dl, a);
+                free(d);
+            }
+            CHECK(fi->session_proto == 2 && !friend_takes_permit_online(fi) && permit_online_tries == tries,
+                  "live userinfo proto 2 (downgraded): still no online packet 37");
+            {
+                Packet *cp = packet_create(PACKET_TYPE_USERINFO, NULL);
+                uint8_t *d; size_t dl;
+                packet_set_name(cp, "b"); packet_set_descr(cp, ""); packet_set_gender(cp, "");
+                packet_set_phone(cp, ""); packet_set_email(cp, ""); packet_set_region(cp, "");
+                packet_set_platform(cp, "test"); packet_set_os_version(cp, ""); packet_set_app_version(cp, "");
+                packet_set_avatar_url(cp, ""); packet_set_url(cp, ""); packet_set_ens(cp, ""); packet_set_extra(cp, "");
+                packet_set_proto_version(cp, 3);
+                d = packet_encode(cp, &dl);
+                packet_free(cp);
+                notify_friend_description_cb(fn, d, dl, a);
+                free(d);
+            }
+            CHECK(fi->session_proto == 3 && friend_takes_permit_online(fi) && permit_online_tries == tries + 1,
+                  "live userinfo proto 3: packet 37 tried over the session once");
+            notify_friend_connection_cb(fn, false, a);
+            CHECK(fi->session_proto == 0 && fi->client.proto_version == 3 && !friend_takes_permit_online(fi),
+                  "disconnect clears the session flag (the saved 3 stays, unused)");
+            tries = permit_online_tries;
+            notify_friend_connection_cb(fn, true, a);
+            CHECK(permit_online_tries == tries, "reconnect: nothing online until the new userinfo");
+            deref(fi);
+        }
+    }
+
+    printf("(k) registry merge: registry base + this install's pending ops\n");
+    {
+        Mailbox *m = a->mailbox;
+        cJSON *remote;
+        bool differs;
+        char kx[] = "11111111111111111111111111111111";
+        char ky[] = "22222222222222222222222222222222";
+        char kz[] = "33333333333333333333333333333333";
+
+        pthread_mutex_lock(&m->lock);
+        cJSON_Delete(m->floors); m->floors = cJSON_CreateObject();
+        cJSON_Delete(m->ops);    m->ops = cJSON_CreateArray();
+        /* local view after an earlier sync: X and Y; no pending ops */
+        cJSON_AddNumberToObject(m->floors, kx, 1000);
+        cJSON_AddNumberToObject(m->floors, ky, 2000);
+        /* the registry now: another install deleted X (rule 2) */
+        remote = cJSON_Parse("{\"v\":1,\"version\":9,\"policy\":{\"stranger\":\"legacy\",\"quota\":0,"
+                             "\"retentionDays\":0,\"capacityMB\":0},\"floors\":{\"22222222222222222222222222222222\":2000}}");
+        differs = merge_remote(m, remote);
+        CHECK(!differs && !cJSON_GetObjectItem(m->floors, kx) &&
+              cJSON_GetObjectItem(m->floors, ky)->valuedouble == 2000 && m->version == 9,
+              "a floor deleted by another install stays deleted, and no PUT is due");
+
+        /* this install now removes Z and re-adds Y (rule 2) */
+        cJSON_AddNumberToObject(m->floors, kz, 5000); push_op(m, "floor", kz, 5000);
+        cJSON_DeleteItemFromObject(m->floors, ky);    push_op(m, "delete", ky, 0);
+        cJSON_Delete(remote);
+        /* a 409 copy: another install raised Y and set X again */
+        remote = cJSON_Parse("{\"v\":1,\"version\":10,\"policy\":{\"stranger\":\"legacy\",\"quota\":0,"
+                             "\"retentionDays\":0,\"capacityMB\":0},\"floors\":{\"22222222222222222222222222222222\":2500,"
+                             "\"11111111111111111111111111111111\":3000}}");
+        differs = merge_remote(m, remote);
+        CHECK(differs && cJSON_GetArraySize(m->floors) == 2 &&
+              cJSON_GetObjectItem(m->floors, kx)->valuedouble == 3000 &&
+              cJSON_GetObjectItem(m->floors, kz)->valuedouble == 5000 &&
+              !cJSON_GetObjectItem(m->floors, ky) && m->version == 10,
+              "our ops go on top of the 409 copy (Z set, Y deleted), the rest is the registry's");
+        drop_ops(m, 1);
+        CHECK(cJSON_GetArraySize(m->ops) == 1, "a good PUT drops only the ops it carried");
+        cJSON_Delete(remote);
+        pthread_mutex_unlock(&m->lock);
     }
 
     carrier_kill(a);
