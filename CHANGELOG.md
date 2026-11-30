@@ -1,3 +1,9 @@
+## Message requests (2026-11-30)
+
+- An offline (Express) message from a non-friend used to wait in the hold store until the sender became a friend, unseen. New opt-in `carrier_set_nonfriend_message_callback(Carrier *, CarrierNonFriendMessageCallback *)` (a setter, so `CarrierCallbacks` keeps its layout): the Express pull decrypts such a message and hands it to `void cb(Carrier *, const char *from, const void *msg, size_t len, int64_t timestamp_us, void *context)` on the carrier thread, never through `friend_message`; the sender is never added as a friend
+- `CARRIER_NONFRIEND_MESSAGES_PER_DAY` = 5 per sender per 24 h (in memory, 256 senders); the rest, and everything when no callback is set, are held as before (14 days, bounded) and arrive through `friend_message` if the sender becomes a friend
+- `tests/unit/nonfriend_msg_test` (30 checks), `tests/express-multinode/run_nonfriend_test.py` (19 checks, two real Express nodes); the driver gains `--nonfriend` and `sendmsg --count`
+
 ## Requester's avatar on a friend request (2026-11-01)
 
 - `friendreq` gains appended `gender` (CryptoPunk id) and `avatar_url` (<= 128 bytes), the wire format every client follows

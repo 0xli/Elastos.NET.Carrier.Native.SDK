@@ -767,6 +767,29 @@ static int process_message(ExpressConnector *connector,
             return EXP_ITEM_SKIP;
         }
 
+        if (!carrier_is_friend(connector->carrier, pmsg.from) &&
+            carrier_nonfriend_message_take(connector->carrier, pmsg.from)) {
+            // A message request: the application asked for them and this
+            // sender is within today's limit. Decrypting needs only the
+            // sender's userid. Not held: the application has it now.
+            rc = compute_friend_sharedkey(connector->carrier, pmsg.from, shared_key);
+            plain_data = rc < 0 ? NULL : (uint8_t *)calloc(1, pmsg.payload_sz);
+            plain_size = plain_data ? (int)decrypt_data(shared_key, (uint8_t *)pmsg.payload,
+                                                         pmsg.payload_sz, plain_data) : -1;
+            if (plain_size <= 0) {
+                vlogW("Express: offline message from non-friend %s ts=%" PRIu64 " does not decrypt, skipped",
+                      pmsg.from, pmsg.timestamp);
+                free(plain_data);
+                return EXP_ITEM_SKIP;
+            }
+            vlogI("Express: message from non-friend %s ts=%" PRIu64 " delivered as a message request",
+                  pmsg.from, pmsg.timestamp);
+            carrier_notify_offmsg_nonfriend(connector->carrier, pmsg.from, plain_data,
+                                            (size_t)plain_size, pmsg.timestamp);
+            free(plain_data);
+            return EXP_ITEM_OK;
+        }
+
         if (!carrier_is_friend(connector->carrier, pmsg.from)) {
             // Not a friend yet (a friend request may follow): keep it.
             rc = hold_put(connector, pmsg.from, pmsg.timestamp, pmsg.payload, pmsg.payload_sz);
