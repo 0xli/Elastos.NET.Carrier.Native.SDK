@@ -4298,6 +4298,141 @@ static void notify_offmsg_received(Carrier *w, const char *from,
     }
 }
 
+/*
+ * Message requests (2026-11-30). Express accepts a message for any userid; one
+ * from a non-friend used to be held until the sender became a friend (express.c
+ * hold store) and otherwise never shown. With a nonfriend_message callback set
+ * the Express pull hands up to CARRIER_NONFRIEND_MESSAGES_PER_DAY a day per
+ * sender here instead; the rest are held as before.
+ *
+ * Per-sender count over a 24-hour window from the first counted message.
+ * Fixed table; when full, the slot whose window started longest ago is
+ * reused. Userids cost nothing to make, so this limits one sender, not a crowd
+ * of them. Touched by the Express laundry thread only.
+ */
+static bool nonfriend_quota_take(Carrier *w, const char *from, int64_t now)
+{
+    NonFriendQuota *slot = NULL, *oldest = NULL;
+    int i;
+
+    for (i = 0; i < CARRIER_NONFRIEND_QUOTA_SLOTS; i++) {
+        NonFriendQuota *q = &w->nonfriend_quota[i];
+
+        if (q->userid[0] && strcmp(q->userid, from) == 0) {
+            slot = q;
+            break;
+        }
+        if (!oldest || !q->userid[0] ||
+            (oldest->userid[0] && q->window_start < oldest->window_start))
+            oldest = q;
+    }
+
+    if (slot && now - slot->window_start >= CARRIER_NONFRIEND_QUOTA_WINDOW) {
+        slot->window_start = now;
+        slot->count = 0;
+    }
+
+    if (!slot) {
+        slot = oldest;
+        memset(slot, 0, sizeof(*slot));
+        strncpy(slot->userid, from, sizeof(slot->userid) - 1);
+        slot->window_start = now;
+    }
+
+    if (slot->count >= CARRIER_NONFRIEND_MESSAGES_PER_DAY)
+        return false;
+
+    slot->count++;
+    return true;
+}
+
+bool carrier_nonfriend_message_take(Carrier *w, const char *from)
+{
+    if (!w->nonfriend_message)
+        return false;   // the application did not ask: hold it, as before
+
+    if (!nonfriend_quota_take(w, from, (int64_t)time(NULL))) {
+        vlogW("Carrier: Offline message from non-friend %s over the limit of %d a day, "
+              "not delivered (held until the sender is a friend)",
+              from, CARRIER_NONFRIEND_MESSAGES_PER_DAY);
+        return false;
+    }
+
+    return true;
+}
+
+static void handle_offline_nonfriend_message_cb(EventBase *base, Carrier *w)
+{
+    OfflineEvent *event = (OfflineEvent *)base;
+    CarrierNonFriendMessageCallback *cb = w->nonfriend_message;
+    Packet *cp;
+    const char *name;
+    const void *data;
+    size_t len;
+
+    cp = packet_decode(event->data, event->length);
+    if (!cp) {
+        vlogE("Carrier: Decode offline message from non-friend failed, dropped");
+        return;
+    }
+
+    if (packet_get_type(cp) != PACKET_TYPE_MESSAGE) {
+        packet_free(cp);
+        vlogE("Carrier: Invalid offline message type from non-friend, dropped");
+        return;
+    }
+
+    name = packet_get_extension(cp);
+    data = packet_get_raw_data(cp);
+    len  = packet_get_raw_data_length(cp);
+
+    if ((name && *name) || !data || !len) {
+        packet_free(cp);
+        vlogW("Carrier: Offline extension or empty message from non-friend %s, dropped",
+              event->from);
+        return;
+    }
+
+    if (carrier_is_friend(w, event->from)) {
+        /* Became a friend between the pull and now: an ordinary message. */
+        if (w->callbacks.friend_message)
+            w->callbacks.friend_message(w, event->from, data, len, event->timestamp,
+                                        true, w->context);
+    } else if (cb) {
+        vlogI("Carrier: Offline message from non-friend %s (message request)", event->from);
+        cb(w, event->from, data, len, event->timestamp, w->context);
+    } else {
+        vlogW("Carrier: Offline message is not from friends, dropped");
+    }
+
+    packet_free(cp);
+}
+
+void carrier_notify_offmsg_nonfriend(Carrier *w, const char *from,
+                                     const uint8_t *msg, size_t len,
+                                     uint64_t timestamp)
+{
+    OfflineEvent *event;
+
+    assert(w);
+    assert(from && *from);
+    assert(msg);
+    assert(len);
+
+    event = rc_zalloc(sizeof(OfflineEvent) + len, NULL);
+    if (event) {
+        strcpy(event->from, from);
+        event->timestamp = timestamp;
+        event->length = len;
+        memcpy(event->data, msg, len);
+
+        event->base.le.data = event;
+        event->base.handle = handle_offline_nonfriend_message_cb;
+        linked_list_push_tail(w->friend_events, &event->base.le);
+        deref(event);
+    }
+}
+
 static void handle_offline_friend_request_cb(EventBase *base, Carrier *w)
 {
     OfflineEvent *event = (OfflineEvent *)base;
@@ -4485,6 +4620,18 @@ int carrier_express_pull_now(Carrier *w)
         return -1;
     }
 
+    return 0;
+}
+
+int carrier_set_nonfriend_message_callback(Carrier *w,
+                                           CarrierNonFriendMessageCallback *callback)
+{
+    if (!w) {
+        carrier_set_error(CARRIER_GENERAL_ERROR(ERROR_INVALID_ARGS));
+        return -1;
+    }
+
+    w->nonfriend_message = callback;
     return 0;
 }
 

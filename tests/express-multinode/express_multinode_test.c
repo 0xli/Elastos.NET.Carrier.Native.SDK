@@ -77,6 +77,19 @@ static void on_friend_message(Carrier *w, const char *from, const void *msg, siz
     pthread_mutex_unlock(&out_lock);
 }
 
+/* --nonfriend: message requests (carrier_set_nonfriend_message_callback). */
+static void on_nonfriend_message(Carrier *w, const char *from, const void *msg, size_t len,
+                                 int64_t timestamp, void *context)
+{
+    (void)context;
+    pthread_mutex_lock(&out_lock);
+    printf("NONFRIEND from=%s len=%zu fnv=%08x ts=%lld isfriend=%d text=%.*s\n", from, len,
+           fnv1a(msg, len), (long long)timestamp, carrier_is_friend(w, from) ? 1 : 0,
+           (int)(len > 64 ? 64 : len), (const char *)msg);
+    fflush(stdout);
+    pthread_mutex_unlock(&out_lock);
+}
+
 static int count_held(const char *data_dir)
 {
     char path[1024];
@@ -126,10 +139,12 @@ static void usage(void)
     fprintf(stderr,
         "usage: express_multinode_test init|send|sendmsg|pull|pullnow --data DIR [--node host:port:pk]...\n"
         "       [--to ADDRESS|USERID --hello TEXT] [--size BYTES] [--wait SECONDS] [--loglevel N]\n"
-        "       [--friend USERID]... [--accept]\n"
+        "       [--friend USERID]... [--accept] [--nonfriend] [--count N]\n"
         "  send     post an offline friend request to --to ADDRESS\n"
-        "  sendmsg  post an offline friend message to --to USERID (--hello text, or --size bytes)\n"
-        "  pull     pull; --friend adds friends first, --accept accepts requests as they arrive\n"
+        "  sendmsg  post an offline friend message to --to USERID (--hello text, or --size bytes);\n"
+        "           --count N posts N of them, text suffixed -1..-N\n"
+        "  pull     pull; --friend adds friends first, --accept accepts requests as they arrive,\n"
+        "           --nonfriend delivers non-friends' messages (NONFRIEND lines)\n"
         "  pullnow  run until \"quit\" on stdin; \"pull [N]\" calls carrier_express_pull_now N times\n");
 }
 
@@ -161,6 +176,8 @@ int main(int argc, char *argv[])
     int wait_sec = 5;
     int loglevel = CarrierLogLevel_Info;
     long size = 0;
+    int count = 1;
+    int nonfriend = 0;
     char *friends[MAX_NODES];
     int nfriends = 0;
     char *node_specs[MAX_NODES];
@@ -187,6 +204,8 @@ int main(int argc, char *argv[])
         { "size",     required_argument, NULL, 's' },
         { "friend",   required_argument, NULL, 'f' },
         { "accept",   no_argument,       NULL, 'A' },
+        { "nonfriend", no_argument,      NULL, 'N' },
+        { "count",    required_argument, NULL, 'c' },
         { NULL, 0, NULL, 0 }
     };
 
@@ -197,7 +216,7 @@ int main(int argc, char *argv[])
     mode = argv[1];
     optind = 2;
 
-    while ((opt = getopt_long(argc, argv, "d:n:t:h:w:l:s:f:A", long_opts, NULL)) != -1) {
+    while ((opt = getopt_long(argc, argv, "d:n:t:h:w:l:s:f:ANc:", long_opts, NULL)) != -1) {
         switch (opt) {
         case 's': size = atol(optarg); break;
         case 'f':
@@ -205,6 +224,8 @@ int main(int argc, char *argv[])
             friends[nfriends++] = optarg;
             break;
         case 'A': g_accept_requests = 1; break;
+        case 'N': nonfriend = 1; break;
+        case 'c': count = atoi(optarg); if (count < 1) count = 1; break;
         case 'd': data_dir = optarg; break;
         case 'n':
             if (nnodes >= MAX_NODES) { usage(); return 2; }
@@ -266,6 +287,8 @@ int main(int argc, char *argv[])
         fprintf(stderr, "carrier_new failed: 0x%x\n", carrier_get_error());
         return 1;
     }
+    if (nonfriend)
+        carrier_set_nonfriend_message_callback(w, on_nonfriend_message);
 
     carrier_get_address(w, address, sizeof(address));
     carrier_get_userid(w, userid, sizeof(userid));
@@ -326,6 +349,8 @@ int main(int argc, char *argv[])
         printf("POSTED to=%s hello=%s\n", to, hello);
         fflush(stdout);
     } else if (strcmp(mode, "sendmsg") == 0) {
+      int c;
+      for (c = 1; c <= count; c++) {
         Packet *cp;
         uint8_t *data;
         size_t len;
@@ -333,7 +358,11 @@ int main(int argc, char *argv[])
         size_t body_len;
         int rc;
 
-        if (size > 0) {
+        if (count > 1 && size <= 0) {
+            body_len = strlen(hello) + 16;
+            body = malloc(body_len);
+            body_len = (size_t)snprintf(body, body_len, "%s-%d", hello, c);
+        } else if (size > 0) {
             long k;
             body_len = (size_t)size;
             body = malloc(body_len);
@@ -362,6 +391,7 @@ int main(int argc, char *argv[])
         printf("POSTEDMSG to=%s len=%zu fnv=%08x\n", to, body_len, fnv1a(body, body_len));
         fflush(stdout);
         free(body);
+      }
     } else if (strcmp(mode, "pullnow") == 0) {
         char line[64];
 

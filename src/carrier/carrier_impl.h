@@ -116,6 +116,18 @@ typedef enum MsgCh {
 } MsgCh;
 */
 
+/* Message requests: per-sender count of offline messages from non-friends
+ * handed to the application (see carrier_set_nonfriend_message_callback).
+ * Touched by the Express laundry thread only. */
+#define CARRIER_NONFRIEND_QUOTA_SLOTS           256
+#define CARRIER_NONFRIEND_QUOTA_WINDOW          (24 * 60 * 60)
+
+typedef struct NonFriendQuota {
+    char userid[CARRIER_MAX_ID_LEN + 1];
+    int64_t window_start;   /* time() of the first message counted */
+    uint32_t count;
+} NonFriendQuota;
+
 struct Carrier {
     DHT dht;
 
@@ -139,6 +151,9 @@ struct Carrier {
     DHTCallbacks dht_callbacks;
 
     linked_list_t *friend_events; // for friend_added/removed.
+
+    CarrierNonFriendMessageCallback *nonfriend_message;
+    NonFriendQuota nonfriend_quota[CARRIER_NONFRIEND_QUOTA_SLOTS];
     linked_hashtable_t *friends;
 
     ExpressConnector *connector;
@@ -194,6 +209,15 @@ int carrier_leave_all_groups(Carrier *w);
  * hook and the Express offline path. tests/unit/friendreq_test drives it. */
 void carrier_notify_friend_request(const uint8_t *public_key, const uint8_t *greeting,
                                    size_t length, void *context);
+
+/* Internal: message requests, called by the Express pull (laundry thread).
+ * _take: true if the application set a nonfriend_message callback and this
+ * sender is within CARRIER_NONFRIEND_MESSAGES_PER_DAY (counts it). _notify:
+ * queue the decrypted packet for the callback on the carrier thread. */
+bool carrier_nonfriend_message_take(Carrier *w, const char *from);
+void carrier_notify_offmsg_nonfriend(Carrier *w, const char *from,
+                                     const uint8_t *msg, size_t len,
+                                     uint64_t timestamp);
 
 
 static inline
