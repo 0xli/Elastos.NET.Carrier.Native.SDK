@@ -142,6 +142,7 @@ struct Carrier {
     linked_hashtable_t *friends;
 
     ExpressConnector *connector;
+    struct Mailbox *mailbox;    // permits + registry snapshot, see mailbox.h
     uint32_t offmsgid;
     struct timeval express_expiretime;
     struct timeval unconfirmed_expiretime;

@@ -1,0 +1,104 @@
+{
+  "format": "\"BMP1\" | owner(32) | holder(32) | issued_ms(u64 BE) | sig(64); sig = XEdDSA(owner, bytes 0..75); base58 in HTTP",
+  "valid": [
+    {
+      "owner": "3GFZaB7oNKEhNsMC3YJZFLHg9VoqG6J2DtkqtuVFBox5",
+      "holder": "8dGe4MaCzVxfYE58AHU64ogjCvFEgANWY4euXsH6eMJu",
+      "issued_ms": 1795000000000,
+      "xeddsa_random_hex": "b49d0a6f0457720ea2db4ea18375de70e57ff6cfeeb094ba9ea15ff394b3c964c297d50fea5213f6da93039d053b65d22e490226a1398e6ee2f43aa2bc99a046",
+      "permit_hex": "424d5031219f8d02f422f576553321b8613a7f9376d2a0468748c799b05a016f5806e962714c668df76c3536883144b7147f4df7d9cf9aefe203f49bfa03c5a0597e2b76000001a1ee565e00fa7cf3c52e6e798261bcf4e7e7e2a5777dadf5d7c211ca969f3fd300abc615238d9faac65db2cab64f005e127448e6cd2c32d98d372091d4f54a6f8ec2c0120e",
+      "permit_base58": "Zn3GdYLvKFcpEXGnUwZhdLckmJNGE2QULNMTnCxNVsmd6EGG7uvAcpxSrGHGzJqiRNt4wgVSrjQaCkNhX9oQo5K64WUpZj2bT2xxEshxpygWz4jA9aZagAMHVntNkE2a2QXHmENxQ47W6LmpppD8g8ktCASu1ZGVgh5Dj24Y19q1EzJZ9aTxyCVVHM9bYwf",
+      "packet37_hex": "1000000000000a000c000600070008000a000000000025030c000000080008000000040008000000040000008c000000424d5031219f8d02f422f576553321b8613a7f9376d2a0468748c799b05a016f5806e962714c668df76c3536883144b7147f4df7d9cf9aefe203f49bfa03c5a0597e2b76000001a1ee565e00fa7cf3c52e6e798261bcf4e7e7e2a5777dadf5d7c211ca969f3fd300abc615238d9faac65db2cab64f005e127448e6cd2c32d98d372091d4f54a6f8ec2c0120e"
+    }
+  ],
+  "invalid": [
+    {
+      "case": "issued_ms changed after signing",
+      "permit_hex": "424d5031219f8d02f422f576553321b8613a7f9376d2a0468748c799b05a016f5806e962714c668df76c3536883144b7147f4df7d9cf9aefe203f49bfa03c5a0597e2b76000001a1ee565e01fa7cf3c52e6e798261bcf4e7e7e2a5777dadf5d7c211ca969f3fd300abc615238d9faac65db2cab64f005e127448e6cd2c32d98d372091d4f54a6f8ec2c0120e",
+      "expect_owner": "3GFZaB7oNKEhNsMC3YJZFLHg9VoqG6J2DtkqtuVFBox5",
+      "expect_holder": "8dGe4MaCzVxfYE58AHU64ogjCvFEgANWY4euXsH6eMJu"
+    },
+    {
+      "case": "signature byte flipped",
+      "permit_hex": "424d5031219f8d02f422f576553321b8613a7f9376d2a0468748c799b05a016f5806e962714c668df76c3536883144b7147f4df7d9cf9aefe203f49bfa03c5a0597e2b76000001a1ee565e00fa7cf3c52e6e798261bcf4e7e7e2a5777dadf5d7c211ca961f3fd300abc615238d9faac65db2cab64f005e127448e6cd2c32d98d372091d4f54a6f8ec2c0120e",
+      "expect_owner": "3GFZaB7oNKEhNsMC3YJZFLHg9VoqG6J2DtkqtuVFBox5",
+      "expect_holder": "8dGe4MaCzVxfYE58AHU64ogjCvFEgANWY4euXsH6eMJu"
+    },
+    {
+      "case": "signed by stranger, owner field says owner",
+      "permit_hex": "424d5031219f8d02f422f576553321b8613a7f9376d2a0468748c799b05a016f5806e962714c668df76c3536883144b7147f4df7d9cf9aefe203f49bfa03c5a0597e2b76000001a1ee565e00de57cee062bbad995222d68c0c8452980086755c2a148dc36a8991294d58a9d3c6cffc1b9a410ab5d372a9badfce94d2869bfaeb44b020b2f94455083cb6a48f",
+      "expect_owner": "3GFZaB7oNKEhNsMC3YJZFLHg9VoqG6J2DtkqtuVFBox5",
+      "expect_holder": "8dGe4MaCzVxfYE58AHU64ogjCvFEgANWY4euXsH6eMJu"
+    },
+    {
+      "case": "valid permit, but presented by stranger (holder mismatch)",
+      "permit_hex": "424d5031219f8d02f422f576553321b8613a7f9376d2a0468748c799b05a016f5806e962714c668df76c3536883144b7147f4df7d9cf9aefe203f49bfa03c5a0597e2b76000001a1ee565e00fa7cf3c52e6e798261bcf4e7e7e2a5777dadf5d7c211ca969f3fd300abc615238d9faac65db2cab64f005e127448e6cd2c32d98d372091d4f54a6f8ec2c0120e",
+      "expect_owner": "3GFZaB7oNKEhNsMC3YJZFLHg9VoqG6J2DtkqtuVFBox5",
+      "expect_holder": "CcBfh59MTkn8jEKbMLeaHajkiWUX5RsNKec2qAau7RGu"
+    },
+    {
+      "case": "valid permit, but for another mailbox (owner mismatch)",
+      "permit_hex": "424d5031219f8d02f422f576553321b8613a7f9376d2a0468748c799b05a016f5806e962714c668df76c3536883144b7147f4df7d9cf9aefe203f49bfa03c5a0597e2b76000001a1ee565e00fa7cf3c52e6e798261bcf4e7e7e2a5777dadf5d7c211ca969f3fd300abc615238d9faac65db2cab64f005e127448e6cd2c32d98d372091d4f54a6f8ec2c0120e",
+      "expect_owner": "CcBfh59MTkn8jEKbMLeaHajkiWUX5RsNKec2qAau7RGu",
+      "expect_holder": "8dGe4MaCzVxfYE58AHU64ogjCvFEgANWY4euXsH6eMJu"
+    },
+    {
+      "case": "magic BMP2",
+      "permit_hex": "424d5032219f8d02f422f576553321b8613a7f9376d2a0468748c799b05a016f5806e962714c668df76c3536883144b7147f4df7d9cf9aefe203f49bfa03c5a0597e2b76000001a1ee565e00fa7cf3c52e6e798261bcf4e7e7e2a5777dadf5d7c211ca969f3fd300abc615238d9faac65db2cab64f005e127448e6cd2c32d98d372091d4f54a6f8ec2c0120e",
+      "expect_owner": "3GFZaB7oNKEhNsMC3YJZFLHg9VoqG6J2DtkqtuVFBox5",
+      "expect_holder": "8dGe4MaCzVxfYE58AHU64ogjCvFEgANWY4euXsH6eMJu"
+    },
+    {
+      "case": "truncated (139 bytes)",
+      "permit_hex": "424d5031219f8d02f422f576553321b8613a7f9376d2a0468748c799b05a016f5806e962714c668df76c3536883144b7147f4df7d9cf9aefe203f49bfa03c5a0597e2b76000001a1ee565e00fa7cf3c52e6e798261bcf4e7e7e2a5777dadf5d7c211ca969f3fd300abc615238d9faac65db2cab64f005e127448e6cd2c32d98d372091d4f54a6f8ec2c012",
+      "expect_owner": "3GFZaB7oNKEhNsMC3YJZFLHg9VoqG6J2DtkqtuVFBox5",
+      "expect_holder": "8dGe4MaCzVxfYE58AHU64ogjCvFEgANWY4euXsH6eMJu"
+    }
+  ],
+  "floor_rule": [
+    {
+      "case": "no floor",
+      "floor_ms": null,
+      "issued_ms": 1795000000000,
+      "passes": true
+    },
+    {
+      "case": "issued after floor",
+      "floor_ms": 1794999999999,
+      "issued_ms": 1795000000000,
+      "passes": true
+    },
+    {
+      "case": "issued equal to floor",
+      "floor_ms": 1795000000000,
+      "issued_ms": 1795000000000,
+      "passes": false
+    },
+    {
+      "case": "issued before floor",
+      "floor_ms": 1795000000001,
+      "issued_ms": 1795000000000,
+      "passes": false
+    },
+    {
+      "case": "floor but no permit",
+      "floor_ms": 1795000000000,
+      "issued_ms": null,
+      "passes": false
+    }
+  ],
+  "issue_time_rule": [
+    {
+      "case": "now above floor",
+      "now_ms": 1795000000000,
+      "floor_ms": 1794999995000,
+      "issued_ms": 1795000000000
+    },
+    {
+      "case": "clock behind floor (issued = floor+1)",
+      "now_ms": 1794999995000,
+      "floor_ms": 1795000000000,
+      "issued_ms": 1795000000001
+    }
+  ]
+}

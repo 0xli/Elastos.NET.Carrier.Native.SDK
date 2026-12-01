@@ -125,6 +125,8 @@ const ErrorDesc error_codes[] = {
     { ERROR_ADD_SELF,                    "Try add myself as friend"},
     { ERROR_BAD_ADDRESS,                 "Bad carrier node address"},
     { ERROR_FRIEND_OFFLINE,              "Friend is being offline" },
+    { ERROR_BAD_FLATBUFFER,              "Bad flat buffer"         },
+    { ERROR_NOT_FRIEND,                  "No longer a friend: the recipient's mailbox refused it" },
     { ERROR_UNKNOWN,                     "Unknown error"           }
 };
 

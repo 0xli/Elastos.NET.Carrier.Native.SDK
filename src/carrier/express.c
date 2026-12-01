@@ -45,6 +45,7 @@
 #include <time.h>
 
 #include <cjson/cJSON.h>
+#include <sodium.h>
 #include <crystal.h>
 
 //#include "dht.h"
@@ -54,6 +55,7 @@
 #include "packet.h"
 #include "express.h"
 #include "http_client.h"
+#include "mailbox.h"
 
 /*
  * One configured Express node. Every node is an independent store with its
@@ -154,6 +156,12 @@ typedef struct {
     char to[CARRIER_MAX_ADDRESS_LEN + 1];
     ExpressMessageType type;
     uint32_t msgid;
+
+    /* Mailbox permits: the node being posted to (its box key with us) and
+     * the SHA-256 of the exact body sent, to authenticate a 403 NF1. */
+    const uint8_t *node_shared_key;
+    uint8_t body_hash[32];
+
     size_t data_size;
     uint8_t data[0];
 } ExpSendTasklet;
@@ -1059,8 +1067,20 @@ static int http_do(ExpressConnector *connector,
     }
 
     if (method == HTTP_METHOD_POST) {
+        ExpSendTasklet *task = (ExpSendTasklet *)userdata;
+        char permit[MAILBOX_PERMIT_B58_MAX];
+
         http_client_set_header(http_client, "Content-Type", "application/binary");
         // http_client_set_header(http_client, "messageId", "10");
+
+        /* Offline messages carry the recipient's permit for us, when we hold
+         * one (spec mailbox-permits v1.1 section 4). Friend requests do not. */
+        if (task->type == EXPRESS_FRIEND_MESSAGE &&
+            mailbox_get_held_b58(connector->carrier->mailbox, task->to, permit, sizeof(permit)))
+            http_client_set_header(http_client, "X-Mailbox-Permit", permit);
+
+        /* A 403 carries an NF1 body; keep whatever the node answers. */
+        http_client_enable_response_body(http_client);
 
         rc = http_client_set_request_body(http_client, http_write_data, userdata);
         if (rc != 0) {
@@ -1092,6 +1112,26 @@ static int http_do(ExpressConnector *connector,
         vlogW("Express: Failed to get response code.(CURLE: %d)", rc);
         return CARRIER_EXPRESS_ERROR(conv_curlcode(rc));
     }
+    if (method == HTTP_METHOD_POST && http_client_rescode == 403) {
+        ExpSendTasklet *task = (ExpSendTasklet *)userdata;
+        uint8_t to_key[32];
+        const uint8_t *body = (const uint8_t *)http_client_get_response_body(http_client);
+        size_t body_len = http_client_get_response_body_length(http_client);
+        bool refused = task->type == EXPRESS_FRIEND_MESSAGE && task->node_shared_key &&
+                       base58_decode(task->to, strlen(task->to), to_key, sizeof(to_key)) == sizeof(to_key) &&
+                       mailbox_nf1_check(task->node_shared_key, body, body_len, to_key, task->body_hash);
+
+        http_client_close(http_client);
+        if (refused) {
+            vlogW("Express: %s refused our message to %s: not a friend (authenticated 403)",
+                  ip, task->to);
+            return CARRIER_GENERAL_ERROR(ERROR_NOT_FRIEND);
+        }
+        vlogW("Express: %s answered 403 without a valid NF1 body (%zu bytes), treated as a failure",
+              ip, body_len);
+        return CARRIER_EXPRESS_ERROR(ERROR_WRONG_STATE);
+    }
+
     if((method == HTTP_METHOD_POST && http_client_rescode != 201)
     || (method == HTTP_METHOD_GET && http_client_rescode != 200)
     || (method == HTTP_METHOD_DELETE && http_client_rescode != 205)) {
@@ -1232,6 +1272,9 @@ static int postmsg_runner(ExpTasklet *base)
             return rc;
         }
         task->crypted_data_cache.size = rc;
+        task->node_shared_key = node->shared_key;
+        crypto_hash_sha256(task->body_hash, task->crypted_data_cache.data,
+                           (unsigned long long)task->crypted_data_cache.size);
 
         rc = http_do(connector, node->ipv4, node->port,
                      path, HTTP_METHOD_POST,
@@ -1246,6 +1289,8 @@ static int postmsg_runner(ExpTasklet *base)
                       idx, node->ipv4, (unsigned)node->port, idx);
             break;
         }
+        if (rc == (int)CARRIER_GENERAL_ERROR(ERROR_NOT_FRIEND))
+            break;  // the owner's registry says no: every node would say the same
         vlogW("Express: post to node #%d %s:%u failed (%x), trying next",
               idx, node->ipv4, (unsigned)node->port, rc);
     }

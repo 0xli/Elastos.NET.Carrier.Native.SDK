@@ -1,0 +1,54 @@
+{
+  "format": "body = nonce(24) | crypto_box(node secret → frm public, \"NF1\" | to(32) | ts_ms(u64 BE) | SHA-256(request body)(32)); HTTP 403 with CORS headers",
+  "node": {
+    "public_hex": "6e04e41fdca681e50046b6ab4d777e57b9a8c1c9f95223a9c9360c9e6cfead34",
+    "userid": "8QUB1DPATXctQm2NTAz398h5BJe3ixsQqgpgrNUupwwh"
+  },
+  "valid": [
+    {
+      "frm": "8dGe4MaCzVxfYE58AHU64ogjCvFEgANWY4euXsH6eMJu",
+      "to": "3GFZaB7oNKEhNsMC3YJZFLHg9VoqG6J2DtkqtuVFBox5",
+      "ts_ms": 1795000120000,
+      "request_body_hex": "f1f09ddf205990e23ebcba1ffb45588a767a5345ce72854eb177a019188d64fd",
+      "nonce_hex": "759b04377fcd8a90ffac9ae902f4fd500e7a51d1dd5799d2",
+      "body_hex": "759b04377fcd8a90ffac9ae902f4fd500e7a51d1dd5799d227959e71be26b84a507247a8d88a0e8118fde0f3b6de0d7fc79a93be0b28575cb559bb82225da61b500f6fe53de014b80b928f8492bbc3f12658aea9967fb4e5ddcf0a9f4e8f37e1b3740341bec58ed083409c023102d4b5884d51"
+    }
+  ],
+  "invalid": [
+    {
+      "case": "replayed against a different request body (hash mismatch)",
+      "frm": "8dGe4MaCzVxfYE58AHU64ogjCvFEgANWY4euXsH6eMJu",
+      "to": "3GFZaB7oNKEhNsMC3YJZFLHg9VoqG6J2DtkqtuVFBox5",
+      "request_body_hex": "fa2fc09cbd5e0ec23075c8ace4cbef84250376199042b975ed33813768c097b4",
+      "body_hex": "759b04377fcd8a90ffac9ae902f4fd500e7a51d1dd5799d227959e71be26b84a507247a8d88a0e8118fde0f3b6de0d7fc79a93be0b28575cb559bb82225da61b500f6fe53de014b80b928f8492bbc3f12658aea9967fb4e5ddcf0a9f4e8f37e1b3740341bec58ed083409c023102d4b5884d51"
+    },
+    {
+      "case": "refusal for another recipient",
+      "frm": "8dGe4MaCzVxfYE58AHU64ogjCvFEgANWY4euXsH6eMJu",
+      "to": "3GFZaB7oNKEhNsMC3YJZFLHg9VoqG6J2DtkqtuVFBox5",
+      "request_body_hex": "f1f09ddf205990e23ebcba1ffb45588a767a5345ce72854eb177a019188d64fd",
+      "body_hex": "759b04377fcd8a90ffac9ae902f4fd500e7a51d1dd5799d23edbb2563af30420658600ee0a38c0c318fde07e5aa12ea8e753cd31076b725b9f785315773a6c82a5ca9592846df4bf5e9be78492bbc3f12658aea9967fb4e5ddcf0a9f4e8f37e1b3740341bec58ed083409c023102d4b5884d51"
+    },
+    {
+      "case": "sealed by a key that is not the node's",
+      "frm": "8dGe4MaCzVxfYE58AHU64ogjCvFEgANWY4euXsH6eMJu",
+      "to": "3GFZaB7oNKEhNsMC3YJZFLHg9VoqG6J2DtkqtuVFBox5",
+      "request_body_hex": "f1f09ddf205990e23ebcba1ffb45588a767a5345ce72854eb177a019188d64fd",
+      "body_hex": "759b04377fcd8a90ffac9ae902f4fd500e7a51d1dd5799d23ff73b048f1554fcda59308257f7a25bc02ea1b0d6195c4e0cbba97015304dbf529f73d0ea66f551a86b9eb21371f93453503ac9c62e633d34427dd34ab95796132440ff46c2039e74154e187eaeb8f6465ea063ed33189b2dd683"
+    },
+    {
+      "case": "ciphertext byte flipped",
+      "frm": "8dGe4MaCzVxfYE58AHU64ogjCvFEgANWY4euXsH6eMJu",
+      "to": "3GFZaB7oNKEhNsMC3YJZFLHg9VoqG6J2DtkqtuVFBox5",
+      "request_body_hex": "f1f09ddf205990e23ebcba1ffb45588a767a5345ce72854eb177a019188d64fd",
+      "body_hex": "759b04377fcd8a90ffac9ae902f4fd500e7a51d1dd5799d227959e71be26b84a507247a8d88a0e8119fde0f3b6de0d7fc79a93be0b28575cb559bb82225da61b500f6fe53de014b80b928f8492bbc3f12658aea9967fb4e5ddcf0a9f4e8f37e1b3740341bec58ed083409c023102d4b5884d51"
+    },
+    {
+      "case": "plain 403 with no body (old node or a proxy)",
+      "frm": "8dGe4MaCzVxfYE58AHU64ogjCvFEgANWY4euXsH6eMJu",
+      "to": "3GFZaB7oNKEhNsMC3YJZFLHg9VoqG6J2DtkqtuVFBox5",
+      "request_body_hex": "f1f09ddf205990e23ebcba1ffb45588a767a5345ce72854eb177a019188d64fd",
+      "body_hex": ""
+    }
+  ]
+}

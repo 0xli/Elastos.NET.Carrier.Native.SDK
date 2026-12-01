@@ -16,6 +16,12 @@
  *          prints "PULLNOW calls=N ok=K err=0x.. t=<ms>"; "quit" (or EOF)
  *          ends. Prints "READY" once the loop is running. Messages print as
  *          in pull mode, with t=<ms> (wall clock) appended.
+ *   sendrcpt send --hello as a friend message to --to USERID (made a friend
+ *          locally first) through carrier_send_friend_message; the friend is
+ *          offline, so it goes to Express. Prints "RECEIPT msgid=.. state=..
+ *          err=0x.." when the receipt arrives (state 1 offline, 2 error).
+ *   --registry URL  mailbox registry (default: off in this driver);
+ *   --remove USERID remove that friend before running.
  *   pull   run the carrier loop, which pulls from every node right away,
  *          for --wait seconds; print "REQUEST from=<userid> hello=<text>"
  *          for each offline friend request delivered, then print the
@@ -73,6 +79,16 @@ static void on_friend_message(Carrier *w, const char *from, const void *msg, siz
     pthread_mutex_lock(&out_lock);
     printf("MESSAGE from=%s len=%zu fnv=%08x ts=%lld offline=%d t=%lld\n", from, len, fnv1a(msg, len),
            (long long)timestamp, offline ? 1 : 0, now_ms());
+    fflush(stdout);
+    pthread_mutex_unlock(&out_lock);
+}
+
+static void on_receipt(uint32_t msgid, CarrierReceiptState state, void *context)
+{
+    int err = state == CarrierReceipt_Error ? carrier_get_error() : 0;
+    (void)context;
+    pthread_mutex_lock(&out_lock);
+    printf("RECEIPT msgid=%u state=%d err=0x%x\n", msgid, (int)state, (unsigned)err);
     fflush(stdout);
     pthread_mutex_unlock(&out_lock);
 }
@@ -161,6 +177,9 @@ int main(int argc, char *argv[])
     int wait_sec = 5;
     int loglevel = CarrierLogLevel_Info;
     long size = 0;
+    const char *registry = "";
+    char *removes[MAX_NODES];
+    int nremoves = 0;
     char *friends[MAX_NODES];
     int nfriends = 0;
     char *node_specs[MAX_NODES];
@@ -187,6 +206,8 @@ int main(int argc, char *argv[])
         { "size",     required_argument, NULL, 's' },
         { "friend",   required_argument, NULL, 'f' },
         { "accept",   no_argument,       NULL, 'A' },
+        { "registry", required_argument, NULL, 'R' },
+        { "remove",   required_argument, NULL, 'X' },
         { NULL, 0, NULL, 0 }
     };
 
@@ -197,7 +218,7 @@ int main(int argc, char *argv[])
     mode = argv[1];
     optind = 2;
 
-    while ((opt = getopt_long(argc, argv, "d:n:t:h:w:l:s:f:A", long_opts, NULL)) != -1) {
+    while ((opt = getopt_long(argc, argv, "d:n:t:h:w:l:s:f:AR:X:", long_opts, NULL)) != -1) {
         switch (opt) {
         case 's': size = atol(optarg); break;
         case 'f':
@@ -205,6 +226,11 @@ int main(int argc, char *argv[])
             friends[nfriends++] = optarg;
             break;
         case 'A': g_accept_requests = 1; break;
+        case 'R': registry = optarg; break;
+        case 'X':
+            if (nremoves >= MAX_NODES) { usage(); return 2; }
+            removes[nremoves++] = optarg;
+            break;
         case 'd': data_dir = optarg; break;
         case 'n':
             if (nnodes >= MAX_NODES) { usage(); return 2; }
@@ -222,7 +248,8 @@ int main(int argc, char *argv[])
         usage();
         return 2;
     }
-    if ((strcmp(mode, "send") == 0 || strcmp(mode, "sendmsg") == 0) && (!to || nnodes == 0)) {
+    if ((strcmp(mode, "send") == 0 || strcmp(mode, "sendmsg") == 0 || strcmp(mode, "sendrcpt") == 0) &&
+        (!to || nnodes == 0)) {
         fprintf(stderr, "%s needs --to and at least one --node\n", mode);
         return 2;
     }
@@ -266,6 +293,7 @@ int main(int argc, char *argv[])
         fprintf(stderr, "carrier_new failed: 0x%x\n", carrier_get_error());
         return 1;
     }
+    carrier_set_mailbox_registry(w, registry);
 
     carrier_get_address(w, address, sizeof(address));
     carrier_get_userid(w, userid, sizeof(userid));
@@ -278,6 +306,15 @@ int main(int argc, char *argv[])
     for (i = 0; i < nfriends; i++) {
         int rc = carrier_accept_friend(w, friends[i]);
         printf("FRIEND %s rc=%d%s\n", friends[i], rc,
+               rc < 0 && carrier_get_error() == CARRIER_GENERAL_ERROR(ERROR_ALREADY_EXIST) ? " (already)" : "");
+    }
+    for (i = 0; i < nremoves; i++) {
+        int rc = carrier_remove_friend(w, removes[i]);
+        printf("REMOVED %s rc=%d\n", removes[i], rc);
+    }
+    if (strcmp(mode, "sendrcpt") == 0) {
+        int rc = carrier_accept_friend(w, to);
+        printf("FRIEND %s rc=%d%s\n", to, rc,
                rc < 0 && carrier_get_error() == CARRIER_GENERAL_ERROR(ERROR_ALREADY_EXIST) ? " (already)" : "");
     }
     fflush(stdout);
@@ -362,6 +399,12 @@ int main(int argc, char *argv[])
         printf("POSTEDMSG to=%s len=%zu fnv=%08x\n", to, body_len, fnv1a(body, body_len));
         fflush(stdout);
         free(body);
+    } else if (strcmp(mode, "sendrcpt") == 0) {
+        uint32_t msgid = 0;
+        int rc = carrier_send_friend_message(w, to, hello, strlen(hello), &msgid, on_receipt, NULL);
+        printf("SENT to=%s rc=%d msgid=%u err=0x%x\n", to, rc, msgid,
+               rc < 0 ? (unsigned)carrier_get_error() : 0u);
+        fflush(stdout);
     } else if (strcmp(mode, "pullnow") == 0) {
         char line[64];
 

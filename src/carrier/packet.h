@@ -41,6 +41,9 @@ typedef struct Packet Packet;
 #define PACKET_TYPE_INVITE_REQUEST             34
 #define PACKET_TYPE_INVITE_RESPONSE            35
 #define PACKET_TYPE_BULKMSG                    36
+/* Mailbox permit (spec mailbox-permits v1.1): body = the friendmsg body, msg =
+ * the 140 permit bytes. Old clients drop it (unknown type, online and offline). */
+#define PACKET_TYPE_MAILBOX_PERMIT             37
 
 #define PACKET_TYPE_MAX                        95
 
