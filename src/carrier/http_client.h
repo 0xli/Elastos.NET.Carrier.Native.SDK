@@ -68,7 +68,7 @@ int http_client_set_url_escape(http_client_t *, const char *url);
 int http_client_set_path(http_client_t *, const char *path);
 int http_client_set_query(http_client_t *, const char *name, const char *value);
 int http_client_set_header(http_client_t *, const char *name, const char *value);
-int http_client_set_timeout(http_client_t *, int timeout /* seconds */);
+int http_client_set_timeout(http_client_t *, int timeout /* milliseconds (CURLOPT_TIMEOUT_MS) */);
 int http_client_set_version(http_client_t *, http_version_t version);
 
 int http_client_get_url_escape(http_client_t *, char **url);

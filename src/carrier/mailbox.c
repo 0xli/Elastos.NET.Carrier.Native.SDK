@@ -24,7 +24,7 @@
 #include "mailbox.h"
 
 #define MAILBOX_FILE                "mailbox.json"
-#define REGISTRY_TIMEOUT_SEC        10
+#define REGISTRY_TIMEOUT_MS         (10 * 1000)  /* http_client_set_timeout takes ms */
 #define RETRY_MIN_SEC               15
 #define RETRY_MAX_SEC               3600
 #define PUT_CONFLICT_ROUNDS         3
@@ -523,7 +523,7 @@ static long registry_request(Mailbox *m, http_method_t method, const char *url,
     }
     if (rc == 0) rc = http_client_set_response_header(c, on_header, hdr);
     if (rc == 0) rc = http_client_enable_response_body(c);
-    if (rc == 0) http_client_set_timeout(c, REGISTRY_TIMEOUT_SEC);
+    if (rc == 0) http_client_set_timeout(c, REGISTRY_TIMEOUT_MS);
     if (rc == 0) rc = http_client_request(c);
     if (rc == 0 && http_client_get_response_code(c, &status) != 0)
         status = -1;
