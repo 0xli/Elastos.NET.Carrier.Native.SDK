@@ -517,6 +517,36 @@ int http_client_set_timeout(http_client_t *client, int timeout)
     return 0;
 }
 
+int http_client_set_timeouts(http_client_t *client, long connect_ms, long total_ms,
+                             long low_speed_bytes, long low_speed_secs)
+{
+    CURLcode code;
+
+    assert(client);
+    assert(connect_ms > 0);
+    assert(total_ms >= 0);
+
+    code = curl_easy_setopt(client->curl, CURLOPT_CONNECTTIMEOUT_MS, connect_ms);
+    if (code != CURLE_OK)
+        return code;
+
+    code = curl_easy_setopt(client->curl, CURLOPT_TIMEOUT_MS, total_ms);
+    if (code != CURLE_OK)
+        return code;
+
+    code = curl_easy_setopt(client->curl, CURLOPT_LOW_SPEED_LIMIT,
+                            low_speed_secs > 0 ? low_speed_bytes : 0L);
+    if (code != CURLE_OK)
+        return code;
+
+    code = curl_easy_setopt(client->curl, CURLOPT_LOW_SPEED_TIME,
+                            low_speed_secs > 0 ? low_speed_secs : 0L);
+    if (code != CURLE_OK)
+        return code;
+
+    return 0;
+}
+
 int http_client_set_version(http_client_t *client, http_version_t version)
 {
     CURLcode code;

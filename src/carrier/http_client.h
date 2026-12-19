@@ -69,6 +69,14 @@ int http_client_set_path(http_client_t *, const char *path);
 int http_client_set_query(http_client_t *, const char *name, const char *value);
 int http_client_set_header(http_client_t *, const char *name, const char *value);
 int http_client_set_timeout(http_client_t *, int timeout /* milliseconds (CURLOPT_TIMEOUT_MS) */);
+/*
+ * Connect phase (DNS, TCP, TLS) in ms; total in ms, 0 for none; abort when
+ * the transfer averages under low_speed_bytes per second for low_speed_secs
+ * (0 to disable). CURLOPT_CONNECTTIMEOUT_MS, CURLOPT_TIMEOUT_MS,
+ * CURLOPT_LOW_SPEED_LIMIT, CURLOPT_LOW_SPEED_TIME.
+ */
+int http_client_set_timeouts(http_client_t *, long connect_ms, long total_ms,
+                             long low_speed_bytes, long low_speed_secs);
 int http_client_set_version(http_client_t *, http_version_t version);
 
 int http_client_get_url_escape(http_client_t *, char **url);
