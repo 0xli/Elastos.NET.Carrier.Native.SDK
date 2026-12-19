@@ -178,8 +178,27 @@ typedef struct {
 static const int  EXP_CURLCODE_MASK    = 0x00001000;
 static const int  EXP_HTTP_MAGICNUM    = 0xCA6EE595;
 static const int  EXP_HTTP_MAGICSIZE   = 4;
-static const int  EXP_HTTP_REQ_TIMEOUT     = 15 * 1000; // ms (was 60 s: one dead node stalled every offline send behind it)
-static const int  EXP_HTTP_HEAD_TIMEOUT     = 5 * 1000; // ms
+/*
+ * HTTP limits. A fixed 15 s total for every request failed any body that
+ * takes longer than 15 s on the link: a 15 MB offline message needed about
+ * 8.5 Mbit/s to post, and a big waiting message aborted every pull until the
+ * device was on a fast link. The limits now follow the transfer:
+ *  - connect (DNS, TCP, TLS): 15 s, as before, so a dead node is skipped as
+ *    fast as before (was 60 s once: one dead node stalled every send);
+ *  - low speed: a transfer averaging under 1 KB/s for 30 s is cut, whatever
+ *    its size, so a stalled node cannot hold the laundry thread;
+ *  - total: a POST gets 15 s plus its body at 32 KiB/s (a small post keeps
+ *    the old 15 s bound, 16 MiB gets about 9 min); a GET, whose size is not
+ *    known in advance, 10 min (15 MiB needs about 0.2 Mbit/s; a pull that is
+ *    cut keeps the frames it finished); HEAD 5 s and DELETE 15 s, as before.
+ */
+static const long EXP_HTTP_CONNECT_TIMEOUT  = 15 * 1000;       // ms
+static const long EXP_HTTP_REQ_TIMEOUT      = 15 * 1000;       // ms, small requests (and the POST base)
+static const long EXP_HTTP_POST_MIN_RATE    = 32 * 1024;       // bytes/s the POST ceiling allows for its body
+static const long EXP_HTTP_GET_TIMEOUT      = 10 * 60 * 1000;  // ms
+static const long EXP_HTTP_HEAD_TIMEOUT     = 5 * 1000;        // ms
+static const long EXP_HTTP_LOW_SPEED_BYTES  = 1024;            // bytes/s ...
+static const long EXP_HTTP_LOW_SPEED_SECS   = 30;              // ... for this long: abort
 #define  EXP_HTTP_URL_MAXSIZE 1024
 static const char *EXP_STATE_FILENAME = "express_state.dat";
 static const char *EXP_HOLD_DIRNAME   = "express_hold";
@@ -1097,8 +1116,21 @@ static int http_do(ExpressConnector *connector,
         }
     }
 
-    http_client_set_timeout(http_client,
-                            method == HTTP_METHOD_HEAD ?  EXP_HTTP_HEAD_TIMEOUT : EXP_HTTP_REQ_TIMEOUT);
+    if (method == HTTP_METHOD_HEAD) {
+        http_client_set_timeouts(http_client, EXP_HTTP_HEAD_TIMEOUT, EXP_HTTP_HEAD_TIMEOUT, 0, 0);
+    } else {
+        long total = EXP_HTTP_REQ_TIMEOUT;
+
+        if (method == HTTP_METHOD_GET) {
+            total = EXP_HTTP_GET_TIMEOUT;
+        } else if (method == HTTP_METHOD_POST) {
+            ExpSendTasklet *task = (ExpSendTasklet *)userdata;
+            int64_t body = task->crypted_data_cache.size > 0 ? (int64_t)task->crypted_data_cache.size : 0;
+            total += (long)(body * 1000 / EXP_HTTP_POST_MIN_RATE);
+        }
+        http_client_set_timeouts(http_client, EXP_HTTP_CONNECT_TIMEOUT, total,
+                                 EXP_HTTP_LOW_SPEED_BYTES, EXP_HTTP_LOW_SPEED_SECS);
+    }
     rc = http_client_request(http_client);
     if(rc != 0) {
         http_client_close(http_client);

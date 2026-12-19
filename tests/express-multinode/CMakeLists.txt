@@ -76,3 +76,15 @@ if(EXPRESS_TEST_SANITIZE)
     target_compile_options(express_parse_test PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined)
     target_link_options(express_parse_test PRIVATE -fsanitize=address,undefined)
 endif()
+
+# express_timeout_test runs one real http_do() (connect timeout, low-speed
+# abort, total ceiling) against slow_server.py; run_timeout_test.py drives it.
+add_executable(express_timeout_test express_timeout_test.c)
+add_dependencies(express_timeout_test carrier-static)
+target_include_directories(express_timeout_test PRIVATE
+    ../../src/carrier
+    ../../src/carrier/dht
+    ${CMAKE_CURRENT_BINARY_DIR}/../../src/carrier
+    ${CARRIER_INT_DIST_DIR}/include)
+target_compile_definitions(express_timeout_test PRIVATE CARRIER_BUILD)
+target_link_libraries(express_timeout_test ${LIBS})
