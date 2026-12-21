@@ -25,6 +25,8 @@
 #define express_enqueue_post_message_with_receipt test_express_enqueue_post_message_with_receipt
 #define express_enqueue_pull_messages        test_express_enqueue_pull_messages
 #define express_enqueue_hold_release         test_express_enqueue_hold_release
+#define express_offline_message_done         test_express_offline_message_done
+#define express_get_status                   test_express_get_status
 #define http_read_data                       test_http_read_data
 #define http_write_data                      test_http_write_data
 
@@ -37,6 +39,7 @@
 
 #include "packet_generated.h"
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <sodium.h>
 
 #ifndef EXP_PULL_MAX_BUFFER            /* the old express.c has no cap */
@@ -94,6 +97,26 @@ static void on_message(Carrier *w, const char *from, const void *msg, size_t len
         g_nmsgs++;
     }
     pthread_mutex_unlock(&g_lock);
+}
+
+/* The friend_offline_message callback (section 9): records like on_message
+ * and answers by g_offline_mode. */
+enum { OFFLINE_TAKE = 0, OFFLINE_REFUSE = 1, OFFLINE_DIE = 2 };
+static volatile int g_use_offline_cb;
+static volatile int g_offline_mode;
+static volatile int g_offline_calls;
+
+static bool on_offline_message(Carrier *w, const char *from, const void *msg, size_t len,
+                               int64_t timestamp, void *ctx)
+{
+    g_offline_calls++;
+    if (g_offline_mode == OFFLINE_DIE) {
+        // the process dies after the pull and before the app stored it
+        usleep(300000);
+        _exit(0);
+    }
+    on_message(w, from, msg, len, timestamp, true, ctx);
+    return g_offline_mode == OFFLINE_TAKE;
 }
 
 static int msgs_count(void) { int n; pthread_mutex_lock(&g_lock); n = g_nmsgs; pthread_mutex_unlock(&g_lock); return n; }
@@ -179,6 +202,8 @@ static void start_carrier(void)
     memset(&cbs, 0, sizeof(cbs));
     cbs.friend_request = on_request;
     cbs.friend_message = on_message;
+    if (g_use_offline_cb)
+        cbs.friend_offline_message = on_offline_message;
 
     g_w = carrier_new(&opts, &cbs, NULL);
     if (!g_w) {
@@ -190,6 +215,16 @@ static void start_carrier(void)
     base58_decode(g_w->me.userid, strlen(g_w->me.userid), g_my_pk, len);
     g_w->is_ready = true;   // carrier_accept_friend needs it; no DHT here
     pthread_create(&g_run_thread, NULL, run_thread, g_w);
+    // carrier_kill before carrier_run has set `running` neither stops the
+    // loop nor keeps the core alive under it (a hang, or a crash in the
+    // loop): wait for it, as the iOS app does (CarrierLoopWatch).
+    {
+        int waited = 0;
+        while (!g_w->running && waited < 5000) {
+            usleep(5000);
+            waited += 5;
+        }
+    }
 }
 
 static void stop_carrier(void)
@@ -531,7 +566,7 @@ static void feed(Feed *f) { on_laundry(feed_fn, f); }
 /* ---- hold helpers ---------------------------------------------------- */
 
 #ifndef OLD_EXPRESS
-typedef struct { const char *from; int count; } HeldCount;
+typedef struct { ExpStore *st; const char *from; int count; } HeldCount;
 
 static void held_count_fn(void *arg)
 {
@@ -539,30 +574,39 @@ static void held_count_fn(void *arg)
     linked_list_iterator_t it;
     ExpHeldItem *cur;
     hc->count = 0;
-    if (!conn()->held)
-        return;
-    linked_list_iterate(conn()->held, &it);
-    while (linked_list_iterator_next(&it, (void **)&cur) == 1) {
-        if (!hc->from || strcmp(cur->from, hc->from) == 0)
-            hc->count++;
-        deref(cur);
+    pthread_mutex_lock(&conn()->store_lock);
+    if (hc->st->items) {
+        linked_list_iterate(hc->st->items, &it);
+        while (linked_list_iterator_next(&it, (void **)&cur) == 1) {
+            if (!hc->from || strcmp(cur->from, hc->from) == 0)
+                hc->count++;
+            deref(cur);
+        }
     }
+    pthread_mutex_unlock(&conn()->store_lock);
 }
 
 static int held_count(const char *from)
 {
-    HeldCount hc = { from, 0 };
+    HeldCount hc = { &conn()->hold, from, 0 };
     on_laundry(held_count_fn, &hc);
     return hc.count;
 }
 
-static int hold_files(void)
+static int inbox_count(const char *from)
+{
+    HeldCount hc = { &conn()->inbox, from, 0 };
+    held_count_fn(&hc);   // under store_lock, any thread
+    return hc.count;
+}
+
+static int dir_files(const char *dirname)
 {
     char dir[PATH_MAX];
     DIR *d;
     struct dirent *de;
     int n = 0;
-    snprintf(dir, sizeof(dir), "%s/%s", g_data_dir, EXP_HOLD_DIRNAME);
+    snprintf(dir, sizeof(dir), "%s/%s", g_data_dir, dirname);
     d = opendir(dir);
     if (!d)
         return 0;
@@ -572,6 +616,10 @@ static int hold_files(void)
     closedir(d);
     return n;
 }
+
+static int inbox_files(void) { return dir_files(EXP_INBOX_DIRNAME); }
+
+static int hold_files(void) { return dir_files(EXP_HOLD_DIRNAME); }
 #endif
 
 /* ================================================================== */
@@ -980,6 +1028,204 @@ static void test_until_encoding(void)
 }
 #endif
 
+
+#ifndef OLD_EXPRESS
+/* Wait until the inbox holds `n` items (any thread can read it). */
+static int inbox_settle(int n, int timeout_ms)
+{
+    int waited = 0;
+    while (inbox_count(NULL) != n && waited < timeout_ms) {
+        usleep(20000);
+        waited += 20;
+    }
+    return inbox_count(NULL);
+}
+
+typedef struct { ExpPullTasklet task; int rc; } RunnerArg;
+
+static void test_inbox(void)
+{
+    Body b;
+    Feed f;
+    uint64_t t0 = next_ts_round();
+    int m0, i;
+    char status[1024];
+    pid_t pid;
+    int wstatus = 0;
+
+    printf("\n== 9. friends' messages stay on disk until the app has them\n");
+
+
+    // the new callback, answering for each message
+    stop_carrier();
+    g_use_offline_cb = 1;
+    g_offline_mode = OFFLINE_TAKE;
+    start_carrier();
+    usleep(200000);
+    reset_counts();
+
+    // taken: delivered once, gone from disk after the answer
+    body_init(&b);
+    add_item_M(&b, &g_friend, "inbox-taken", t0 + 1);
+    body_terminator(&b);
+    feed_init(&f, &b, 0);
+    feed(&f);
+    settle(1, 0, 3000);
+    CHECK(msgs_count() == 1 && strcmp(g_msgs[0].text, "inbox-taken") == 0 && g_msgs[0].ts == t0 + 1,
+          "a friend's message is delivered once with its Express timestamp");
+    CHECK(inbox_settle(0, 2000) == 0 && inbox_files() == 0,
+          "taken: the inbox copy is gone (%d indexed, %d files)", inbox_count(NULL), inbox_files());
+    body_free(&b);
+
+    // refused: kept on disk, handed out again by the next release, then taken
+    {
+    reset_counts();
+    g_offline_mode = OFFLINE_REFUSE;
+    body_init(&b);
+    add_item_M(&b, &g_friend, "inbox-refused-once", t0 + 2);
+    body_terminator(&b);
+    feed_init(&f, &b, 0);
+    feed(&f);
+    settle(1, 0, 3000);
+    usleep(200000);
+    CHECK(msgs_count() == 1 && inbox_count(NULL) == 1 && inbox_files() == 1 &&
+          f.task.last_timestamp == t0 + 2,
+          "refused: still on disk (%d file), the pull is acknowledged past it", inbox_files());
+    g_offline_mode = OFFLINE_TAKE;
+    test_express_enqueue_hold_release(conn());
+    settle(2, 0, 3000);
+    CHECK(msgs_count() == 2 && strcmp(g_msgs[1].text, "inbox-refused-once") == 0 && g_msgs[1].ts == t0 + 2,
+          "the next release hands it out again, same text and timestamp");
+    CHECK(inbox_settle(0, 2000) == 0 && inbox_files() == 0, "taken the second time: gone from disk");
+    body_free(&b);
+    }
+
+    // the same item twice in one pull while the app has not answered: one copy
+    {
+    reset_counts();
+    body_init(&b);
+    add_item_M(&b, &g_friend, "inbox-dup", t0 + 3);
+    body_terminator(&b);
+    feed_init(&f, &b, 0);
+    feed(&f);
+    feed_init(&f, &b, 0);   // an unacknowledged node serves it again
+    feed(&f);
+    settle(1, 0, 3000);
+    CHECK(msgs_count() >= 1 && msgs_count() <= 2 && inbox_settle(0, 2000) == 0,
+          "served twice: delivered %d time(s) (app dedupes on from+ts), nothing left on disk", msgs_count());
+    body_free(&b);
+    }
+
+    // the process dies after the pull, before the app stored anything
+    {
+    reset_counts();
+    stop_carrier();
+    fflush(stdout);
+    pid = fork();
+    if (pid == 0) {
+        g_offline_mode = OFFLINE_DIE;
+        start_carrier();
+        usleep(200000);
+        body_init(&b);
+        for (i = 0; i < 3; i++) {
+            char text[32];
+            snprintf(text, sizeof(text), "survives-death-%d", i);
+            add_item_M(&b, &g_friend, text, t0 + 10 + i);
+        }
+        body_terminator(&b);
+        feed_init(&f, &b, 0);
+        feed(&f);                 // the first answer never comes: _exit
+        sleep(5);
+        _exit(3);                 // the callback was not reached
+    }
+    waitpid(pid, &wstatus, 0);
+    CHECK(WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0,
+          "child: pulled 3 messages and died inside the app's callback (exit %d)", WEXITSTATUS(wstatus));
+    CHECK(inbox_files() == 3, "the 3 messages are on disk after the death (%d files)", inbox_files());
+    g_offline_mode = OFFLINE_TAKE;
+    start_carrier();
+    settle(3, 0, 5000);
+    {
+        int seen = 0;
+        for (i = 0; i < msgs_count(); i++)
+            if (strncmp(g_msgs[i].text, "survives-death-", 15) == 0 && g_msgs[i].ts >= t0 + 10 && g_msgs[i].ts <= t0 + 12)
+                seen++;
+        CHECK(msgs_count() == 3 && seen == 3,
+              "after restart: all 3 delivered from the inbox (%d messages)", msgs_count());
+        CHECK(g_msgs[0].ts == t0 + 10 && g_msgs[2].ts == t0 + 12, "in timestamp order");
+    }
+    CHECK(inbox_settle(0, 2000) == 0 && inbox_files() == 0, "and taken: inbox empty");
+    }
+
+    // a file another core on the same data location wrote: indexed and handed out
+    reset_counts();
+    {
+        ExpStore other;
+        uint8_t *payload;
+        size_t plen = friend_payload(&payload, &g_friend, "from-the-other-core");
+        int rc;
+
+        memset(&other, 0, sizeof(other));
+        other = conn()->inbox;
+        other.items = linked_list_create(0, NULL);
+        other.count = 0;
+        other.bytes = 0;
+        rc = store_put(conn(), &other, g_friend.userid, t0 + 20, payload, plen, NULL);
+        deref(other.items);
+        free(payload);
+        CHECK(rc == EXP_ITEM_OK && inbox_files() == 1 && inbox_count(NULL) == 0,
+              "another core's inbox file is on disk, not in this core's index");
+        test_express_enqueue_hold_release(conn());
+        settle(1, 0, 3000);
+        CHECK(msgs_count() == 1 && strcmp(g_msgs[0].text, "from-the-other-core") == 0 && g_msgs[0].ts == t0 + 20,
+              "the next release finds it and hands it out");
+        CHECK(inbox_settle(0, 2000) == 0 && inbox_files() == 0, "taken: gone");
+    }
+
+    // status text
+    CHECK(carrier_get_express_status(g_w, status, sizeof(status)) > 0 &&
+          strstr(status, "node 127.0.0.1:1 watermark") && strstr(status, "inbox 0 message(s)") &&
+          strstr(status, "held for non-friends"),
+          "carrier_get_express_status:\n%s", status);
+
+    // shutdown: a pull ending while the core is being killed acknowledges nothing
+    {
+        RunnerArg ra;
+        ExpNode *node = &conn()->express_nodes[0];
+        uint64_t wm = node->last_timestamp, owed;
+
+        node->pending_del = wm + 1;           // a DELETE would be owed
+        owed = node->pending_del;
+        reset_counts();
+        body_init(&b);
+        add_item_M(&b, &g_friend, "during-shutdown", t0 + 30);
+        body_terminator(&b);
+
+        pthread_mutex_lock(&conn()->lock);
+        conn()->stop_flag = 1;                // what carrier_kill does first
+        pthread_mutex_unlock(&conn()->lock);
+
+        feed_init(&f, &b, 0);
+        f.task.last_timestamp = wm;
+        feed_fn(&f);                          // on this thread: the laundry is stopping
+        CHECK(f.ret == 0 && f.task.last_timestamp == wm && inbox_files() == 0,
+              "a transfer during shutdown is aborted before any item is handled");
+
+        memset(&ra, 0, sizeof(ra));
+        ra.task.base.connector = conn();
+        ra.rc = pullmsgs_runner(&ra.task.base);
+        CHECK(node->last_timestamp == wm && node->pending_del == owed,
+              "the runner during shutdown commits no watermark and sends no DELETE (owed delete kept)");
+        body_free(&b);
+        node->pending_del = 0;
+    }
+    // the connector is stopping: stop the carrier for real
+    stop_carrier();
+    g_use_offline_cb = 0;
+    start_carrier();
+}
+#endif
+
 int main(int argc, char *argv[])
 {
     uint8_t node_pk[PUBLIC_KEY_BYTES], node_sk[SECRET_KEY_BYTES];
@@ -1025,6 +1271,7 @@ int main(int argc, char *argv[])
 #ifndef OLD_EXPRESS
         if (WANT(7)) test_hold();
         if (WANT(8)) test_until_encoding();
+        if (WANT(9)) test_inbox();
 #endif
     }
 

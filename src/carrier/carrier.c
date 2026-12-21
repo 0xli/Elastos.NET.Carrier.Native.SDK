@@ -1361,7 +1361,7 @@ static void carrier_destroy(void *argv)
     dht_kill(&w->dht);
 }
 
-static void notify_offmsg_received(Carrier *w, const char *, const uint8_t *, size_t, uint64_t);
+static void notify_offmsg_received(Carrier *w, const char *, const uint8_t *, size_t, uint64_t, const char *);
 static void notify_offreq_received(Carrier *w, const char *, const uint8_t *, size_t, uint64_t);
 static void notify_offreceipt_received(Carrier *w, const char *, ExpressMessageType, uint32_t, int);
 Carrier *carrier_new(const CarrierOptions *opts, CarrierCallbacks *callbacks,
@@ -4489,6 +4489,15 @@ static int send_friend_message_internal(Carrier *w, const char *to,
     return send_friend_message_internal_ex(w, to, msg, len, msgid, true);
 }
 
+/*
+ * One offline (Express) message, on the carrier thread. Its copy in the
+ * Express inbox goes only when this says it was taken: by the application's
+ * friend_offline_message (its return value), or, without that callback, as
+ * soon as friend_message returns. What can never be delivered (not a friend
+ * any more, undecodable, a named extension) counts as taken, as it was
+ * always dropped. A core killed before this ran answers nothing: the next
+ * run hands the message out again.
+ */
 static void handle_offline_friend_message_cb(EventBase *base, Carrier *w)
 {
     OfflineEvent* event = (OfflineEvent *)base;
@@ -4496,50 +4505,57 @@ static void handle_offline_friend_message_cb(EventBase *base, Carrier *w)
     const char* name;
     const void* data;
     size_t len;
+    bool taken = true;
 
     assert(event->timestamp > 0);
     assert(event->length > 0);
 
     if (!carrier_is_friend(w, event->from)) {
         vlogW("Carrier: Offline message is not from friends, dropped");
-        return;
+        goto done;
     }
 
     cp = packet_decode(event->data, event->length);
     if (!cp) {
         vlogE("Carrier: Decode offline message content failed, dropped");
-        return;
+        goto done;
     }
 
     if (packet_get_type(cp) == PACKET_TYPE_MAILBOX_PERMIT) {
         handle_permit_packet(w, event->from, cp);
         packet_free(cp);
-        return;
+        goto done;
     }
 
     if (packet_get_type(cp) != PACKET_TYPE_MESSAGE) {
         packet_free(cp);
         vlogE("Carrier: Invalid offline message type, dropped");
-        return;
+        goto done;
     }
 
     name = packet_get_extension(cp);
     data = packet_get_raw_data(cp);
     len  = packet_get_raw_data_length(cp);
 
-    assert(data);
-    assert(len > 0);
-
-    if (w->callbacks.friend_message && (!name || !*name))
-        w->callbacks.friend_message(w, event->from, data, len, event->timestamp,
-                                    true, w->context);
+    if (data && len > 0 && (!name || !*name)) {
+        if (w->callbacks.friend_offline_message)
+            taken = w->callbacks.friend_offline_message(w, event->from, data, len,
+                                                        event->timestamp, w->context);
+        else if (w->callbacks.friend_message)
+            w->callbacks.friend_message(w, event->from, data, len, event->timestamp,
+                                        true, w->context);
+    }
 
     packet_free(cp);
+
+done:
+    if (event->item[0] && w->connector)
+        express_offline_message_done(w->connector, event->item, taken);
 }
 
 static void notify_offmsg_received(Carrier *w, const char *from,
                                    const uint8_t *msg, size_t len,
-                                   uint64_t timestamp)
+                                   uint64_t timestamp, const char *item)
 {
     OfflineEvent *event;
 
@@ -4549,17 +4565,24 @@ static void notify_offmsg_received(Carrier *w, const char *from,
     assert(len);
 
     event = rc_zalloc(sizeof(OfflineEvent) + len, NULL);
-    if (event) {
-        strcpy(event->from, from);
-        event->timestamp = timestamp;
-        event->length = len;
-        memcpy(event->data, msg, len);
-
-        event->base.le.data = event;
-        event->base.handle = handle_offline_friend_message_cb;
-        linked_list_push_tail(w->friend_events, &event->base.le);
-        deref(event);
+    if (!event) {
+        // still on disk: handed out again later
+        if (item && w->connector)
+            express_offline_message_done(w->connector, item, false);
+        return;
     }
+
+    strcpy(event->from, from);
+    if (item)
+        strncpy(event->item, item, sizeof(event->item) - 1);
+    event->timestamp = timestamp;
+    event->length = len;
+    memcpy(event->data, msg, len);
+
+    event->base.le.data = event;
+    event->base.handle = handle_offline_friend_message_cb;
+    linked_list_push_tail(w->friend_events, &event->base.le);
+    deref(event);
 }
 
 static void handle_offline_friend_request_cb(EventBase *base, Carrier *w)
@@ -4754,6 +4777,28 @@ int carrier_express_pull_now(Carrier *w)
     }
 
     return 0;
+}
+
+int carrier_get_express_status(Carrier *w, char *buf, size_t len)
+{
+    int rc;
+
+    if (!w || !buf || len == 0) {
+        carrier_set_error(CARRIER_GENERAL_ERROR(ERROR_INVALID_ARGS));
+        return -1;
+    }
+
+    if (!w->connector) {    // no Express node configured
+        carrier_set_error(CARRIER_GENERAL_ERROR(ERROR_NOT_EXIST));
+        return -1;
+    }
+
+    rc = express_get_status(w->connector, buf, len);
+    if (rc < 0) {
+        carrier_set_error(CARRIER_GENERAL_ERROR(ERROR_INVALID_ARGS));
+        return -1;
+    }
+    return rc;
 }
 
 int carrier_send_friend_message_live(Carrier *w, const char *to,

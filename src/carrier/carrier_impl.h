@@ -97,6 +97,7 @@ typedef struct FriendEvent {
 typedef struct OfflineEvent {
     EventBase base;
     char from [CARRIER_MAX_ADDRESS_LEN + 1];
+    char item[160];          // Express store copy to answer for ("" if none)
     int64_t timestamp;
     size_t length;
     uint8_t data[0];
