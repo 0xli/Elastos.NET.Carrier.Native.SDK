@@ -23,6 +23,8 @@
 #define __CARRIER_EXPRESS__
 
 #include <stdint.h>
+#include <stdbool.h>
+#include <stddef.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -40,12 +42,18 @@ typedef void (*ExpressOnRecvCallback)(Carrier *carrier,
                                       const char *from,
                                       const uint8_t *data, size_t size,
                                       uint64_t timestamp);
+/* An offline message from a friend, kept on disk until the application has
+ * it: `item` names the copy; answer with express_offline_message_done(). */
+typedef void (*ExpressOnMsgCallback)(Carrier *carrier,
+                                     const char *from,
+                                     const uint8_t *data, size_t size,
+                                     uint64_t timestamp, const char *item);
 typedef void (*ExpressOnStatCallback)(Carrier *carrier,
                                       const char *from, ExpressMessageType type,
                                       uint32_t msgid, int errcode);
 
 ExpressConnector *express_connector_create(Carrier *carrier,
-                                           ExpressOnRecvCallback on_msg_cb,
+                                           ExpressOnMsgCallback on_msg_cb,
                                            ExpressOnRecvCallback on_req_cb,
                                            ExpressOnStatCallback on_stat_cb);
 
@@ -63,6 +71,10 @@ int express_enqueue_post_message_with_receipt(ExpressConnector *connector,
 int express_enqueue_pull_messages(ExpressConnector *connector);
 
 int express_enqueue_hold_release(ExpressConnector *connector);
+
+void express_offline_message_done(ExpressConnector *connector, const char *item, bool taken);
+
+int express_get_status(ExpressConnector *connector, char *buf, size_t len);
 
 #ifdef __cplusplus
 } // extern "C"
