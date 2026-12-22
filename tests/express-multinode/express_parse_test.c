@@ -1303,6 +1303,46 @@ static void backoff_passed(void)
     pthread_mutex_unlock(&conn()->store_lock);
 }
 
+/* The first inbox item's fields (all < 0 / UINT64_MAX: leave as is). */
+typedef struct { int refused; int handed; uint64_t first_refused_at, next_try, last_handed_at; int found; } ItemFields;
+
+static void inbox_item_get(ItemFields *f)
+{
+    linked_list_iterator_t it;
+    ExpHeldItem *cur;
+    memset(f, 0, sizeof(*f));
+    pthread_mutex_lock(&conn()->store_lock);
+    linked_list_iterate(conn()->inbox.items, &it);
+    if (linked_list_iterator_next(&it, (void **)&cur) == 1) {
+        f->found = 1;
+        f->refused = (int)cur->refused;
+        f->handed = (int)cur->handed;
+        f->first_refused_at = cur->first_refused_at;
+        f->next_try = cur->next_try;
+        f->last_handed_at = cur->last_handed_at;
+        deref(cur);
+    }
+    pthread_mutex_unlock(&conn()->store_lock);
+}
+
+static void inbox_item_set(int refused, uint64_t first_refused_at, uint64_t next_try)
+{
+    linked_list_iterator_t it;
+    ExpHeldItem *cur;
+    pthread_mutex_lock(&conn()->store_lock);
+    linked_list_iterate(conn()->inbox.items, &it);
+    if (linked_list_iterator_next(&it, (void **)&cur) == 1) {
+        if (refused >= 0)
+            cur->refused = (unsigned)refused;
+        if (first_refused_at != UINT64_MAX)
+            cur->first_refused_at = first_refused_at;
+        if (next_try != UINT64_MAX)
+            cur->next_try = next_try;
+        deref(cur);
+    }
+    pthread_mutex_unlock(&conn()->store_lock);
+}
+
 /* The (only) inbox file's path. */
 static int inbox_file_path(char *path, size_t len)
 {
@@ -1481,11 +1521,15 @@ static void test_review(void)
         settle(1, 0, 3000);
         body_free(&b);
         usleep(200000);
+        for (i = 0; i < 2; i++) {          // refused 3 times in all
+            backoff_passed();
+            release_and_wait(500);
+        }
         express_test_clock_offset = 31 * 24 * 3600;
         backoff_passed();
         release_and_wait(500);
-        CHECK(msgs_count() == 1 && inbox_count(NULL) == 0 && inbox_files() == 0,
-              "3: one the app refused and kept refusing for 31 days expires");
+        CHECK(msgs_count() == 3 && inbox_count(NULL) == 0 && inbox_files() == 0,
+              "3: one the app refused 3 times and kept refusing for 31 days expires");
         express_test_clock_offset = 0;
 
         // stored "in the future": the clock was then corrected back two days
@@ -1632,6 +1676,141 @@ static void test_review(void)
         body_free(&b2);
     }
 
+    /* -- R2-1. a message the application dies on: crash loop ends -- */
+    {
+        ItemFields itf;
+        int k, deaths = 0, bad0 = dir_files_ending(EXP_INBOX_DIRNAME, ".bad");
+        uint64_t now;
+
+        reset_counts();
+        stop_carrier();
+        for (k = 0; k < EXP_POISON_HANDOUTS; k++) {
+            fflush(stdout);
+            pid = fork();
+            if (pid == 0) {
+                g_offline_mode = OFFLINE_DIE;
+                start_carrier();
+                usleep(200000);
+                if (k == 0) {
+                    body_init(&b);
+                    add_item_M(&b, &g_friend, "poison", t0 + 80);
+                    body_terminator(&b);
+                    feed_init(&f, &b, 0);
+                    feed(&f);
+                } else {
+                    backoff_passed();   // the test does not wait the minutes
+                    test_express_enqueue_hold_release(conn());
+                }
+                sleep(5);
+                _exit(3);              // the callback was not reached
+            }
+            waitpid(pid, &wstatus, 0);
+            if (WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0)
+                deaths++;
+            if (k == 1) {
+                // after 2 unanswered hand-outs: counted, and it backs off at start
+                g_offline_mode = OFFLINE_REFUSE;
+                g_offline_calls = 0;
+                start_carrier();
+                usleep(1000000);
+                inbox_item_get(&itf);
+                now = (uint64_t)time(NULL);
+                CHECK(itf.found && itf.handed == 2 && itf.refused == 2 && itf.first_refused_at &&
+                      itf.next_try > now && g_offline_calls == 0,
+                      "R2-1: 2 hand-outs never answered: on disk (handed %d), counted as refusals (%d), "
+                      "next try in %d s, not handed out at start", itf.handed, itf.refused,
+                      (int)(itf.next_try - now));
+                stop_carrier();
+            }
+        }
+        CHECK(deaths == EXP_POISON_HANDOUTS, "R2-1: the app died on it %d times in a row", deaths);
+        g_offline_mode = OFFLINE_TAKE;
+        g_offline_calls = 0;
+        start_carrier();
+        usleep(1000000);
+        test_express_get_status(conn(), status, sizeof(status));
+        CHECK(inbox_files() == 0 && dir_files_ending(EXP_INBOX_DIRNAME, ".bad") == bad0 + 1 &&
+              g_offline_calls == 0 && carrier_get_express_status(g_w, status, sizeof(status)) > 0 &&
+              strstr(status, "set aside after 5 hand-outs never answered"),
+              "R2-1: after %d the next start sets it aside as *.bad (kept, not delivered), status:\n%s",
+              EXP_POISON_HANDOUTS, status);
+    }
+
+    /* -- R2-2. TTL from the first refusal, and only after 3 refusals -- */
+    {
+        ItemFields itf;
+        uint64_t now = (uint64_t)time(NULL), stale = now - 40 * 24 * 3600;
+
+        reset_counts();
+        g_offline_mode = OFFLINE_REFUSE;
+        body_init(&b);
+        add_item_M(&b, &g_friend, "refused-then-clock-fixed", t0 + 90);
+        body_terminator(&b);
+        feed_init(&f, &b, 0);
+        feed(&f);
+        settle(1, 0, 3000);
+        body_free(&b);
+        usleep(200000);
+        inbox_item_get(&itf);
+        CHECK(itf.refused == 1 && itf.first_refused_at >= now && itf.first_refused_at <= now + 5,
+              "R2-2: the first refusal is dated (first_refused_at)");
+        // the clock was 40 days off when it refused, then corrected
+        inbox_item_set(-1, stale, 0);
+        release_and_wait(500);
+        CHECK(inbox_files() == 1 && msgs_count() == 2,
+              "R2-2: refused once 40 days ago (by the clock): not expired, handed out again");
+        inbox_item_set(-1, now, UINT64_MAX);   // first refusal: today again
+        backoff_passed();
+        release_and_wait(500);
+        inbox_item_get(&itf);
+        CHECK(itf.refused == 3 && inbox_files() == 1 && itf.first_refused_at == now,
+              "R2-2: third refusal, the first today: kept");
+        // refusals and their first date survive a restart
+        stop_carrier();
+        start_carrier();
+        usleep(300000);
+        inbox_item_get(&itf);
+        CHECK(itf.found && itf.refused == 3 && itf.handed == 3 && itf.first_refused_at == now,
+              "R2-2: after a restart: refused %d, handed %d, first refusal kept", itf.refused, itf.handed);
+        // a first refusal dated in the future counts as now
+        inbox_item_set(-1, now + 40 * 24 * 3600, UINT64_MAX);
+        release_and_wait(500);
+        CHECK(inbox_files() == 1, "R2-2: 3 refusals, the first dated 40 days ahead: not expired");
+        inbox_item_set(-1, stale, UINT64_MAX);
+        release_and_wait(500);
+        CHECK(inbox_files() == 0 && inbox_count(NULL) == 0,
+              "R2-2: 3 refusals, the first 40 days ago: expired");
+    }
+
+    /* -- R2-3. a backwards clock jump can not hold a refused item for long -- */
+    {
+        ItemFields itf;
+        uint64_t now;
+
+        reset_counts();
+        g_offline_mode = OFFLINE_REFUSE;
+        body_init(&b);
+        add_item_M(&b, &g_friend, "next-try-clamped", t0 + 100);
+        body_terminator(&b);
+        feed_init(&f, &b, 0);
+        feed(&f);
+        settle(1, 0, 3000);
+        body_free(&b);
+        usleep(200000);
+        now = (uint64_t)time(NULL);
+        inbox_item_set(-1, UINT64_MAX, now + 10 * 24 * 3600);   // set before the clock went back 10 days
+        release_and_wait(500);
+        inbox_item_get(&itf);
+        CHECK(msgs_count() == 1 && itf.next_try <= now + 3600 + 5,
+              "R2-3: a next try 10 days ahead is cut to an hour (%d s)", (int)(itf.next_try - now));
+        express_test_clock_offset = 3601;
+        g_offline_mode = OFFLINE_TAKE;
+        release_and_wait(500);
+        express_test_clock_offset = 0;
+        CHECK(msgs_count() == 2 && inbox_settle(0, 2000) == 0,
+              "R2-3: an hour later it is handed out and taken");
+    }
+
     /* -- a version 1 hold file (what 0096465 shipped) is still read -- */
     {
         Identity v1sender;
@@ -1664,6 +1843,17 @@ static void test_review(void)
         CHECK(held_count(v1sender.userid) == 1 && access(name, F_OK) == 0 &&
               dir_files_ending(EXP_HOLD_DIRNAME, ".bad") == 0,
               "a version 1 hold file is indexed as it is (not set aside)");
+        // its sender becomes a friend: rewritten as version 3, handed out, taken
+        reset_counts();
+        g_offline_mode = OFFLINE_TAKE;
+        CHECK(carrier_accept_friend(g_w, v1sender.userid) == 0, "the version 1 file's sender is a friend now");
+        test_express_enqueue_hold_release(conn());
+        settle(1, 0, 3000);
+        usleep(300000);
+        CHECK(msgs_count() == 1 && strcmp(g_msgs[0].text, "written-by-0096465") == 0 &&
+              access(name, F_OK) != 0 && held_count(v1sender.userid) == 0 &&
+              dir_files_ending(EXP_HOLD_DIRNAME, ".bad") == 0,
+              "it is rewritten as version 3, delivered and taken; the version 1 file is gone");
     }
 
     /* -- 9. status text cut short stays inside the buffer -- */
