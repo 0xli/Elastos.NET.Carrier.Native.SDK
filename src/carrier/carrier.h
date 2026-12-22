@@ -989,10 +989,15 @@ typedef struct CarrierCallbacks {
      * taken. Return true once the message is stored (or the application
      * decided to drop it): the core then forgets it. Return false when it
      * could not be stored: the core keeps it and calls again later, after
-     * 1, 2, 4... minutes (at most an hour) and not before newer messages;
-     * a message refused for 30 days is dropped. A message the application
-     * has never seen is never dropped. If the process ends before this
-     * returns, the message is delivered again by the next run.
+     * 1, 2, 4... minutes (at most an hour) and not before newer messages.
+     * A message refused at least 3 times, the first time over 30 days ago,
+     * is dropped; one the application has never been given is never
+     * dropped. If the process ends before this returns, the message is
+     * delivered again by the next run (at once the first time; a further
+     * run ending the same way counts as a refusal). A message handed out 5
+     * times in a row without an answer (the application crashes on it) is
+     * set aside on disk, not delivered again, and reported by
+     * carrier_get_express_status.
      *
      * A message can therefore arrive more than once, always with the same
      * from, timestamp and content. Deduplicate on all three: two different

@@ -97,6 +97,7 @@ typedef struct ExpStore {
     size_t bytes;
     int dirty;               // written since the last barrier (store_barrier)
     unsigned quarantined;    // corrupt files set aside (*.bad) since start
+    unsigned poisoned;       // ... of them: handed out EXP_POISON_HANDOUTS times, never answered
     int write_errno;         // last failed write (0: the last write worked)
     uint64_t write_error_at; // seconds since the epoch of that failure
 } ExpStore;
@@ -144,7 +145,14 @@ typedef struct ExpHeldItem {
     uint32_t version;        // of its file
     char name[128];          // file name inside the store's directory
     int queued;              // handed to the app, its answer not in yet
-    unsigned refused;        // times the app said it did not keep it (also on disk)
+    unsigned refused;        // times it was not kept: refusals, and hand-outs never
+                             // answered (found at load); 0 again never
+    unsigned answered;       // `refused` as of the latest answer: what the file
+                             // keeps as refused (a hand-out alone never changes it)
+    unsigned handed;         // times handed to the application (on disk, written
+                             // before each hand-out)
+    uint64_t first_refused_at; // seconds, the first time it was not kept (0: never)
+    uint64_t last_handed_at; // seconds, the latest hand-out (0: never)
     uint64_t next_try;       // a refused item is not handed out before this (s)
 } ExpHeldItem;
 
@@ -159,19 +167,31 @@ typedef struct {
     char from[CARRIER_MAX_ID_LEN + 1];
 } ExpHeldHeader;
 
-/* Version 2 files carry this right after the header, before the payload:
+/* Version 3 files carry this right after the header, before the payload:
  * the content hash that, with sender and timestamp, names the message (two
- * different messages can share a microsecond timestamp), and how often the
- * application refused it, so the refusal count survives a restart. */
+ * different messages can share a microsecond timestamp); how often it was
+ * not kept and since when (the TTL), and how often it was handed out and
+ * when last (written before each hand-out: a hand-out never answered is an
+ * application that died on it). Version 2 (never released) has the first
+ * 16 bytes only, with handed 0. Updated in place (pwrite). */
 typedef struct {
     uint64_t hash;
     uint32_t refused;
-    uint32_t reserved;
+    uint32_t handed;
+    uint64_t first_refused_at;
+    uint64_t last_handed_at;
 } ExpHeldExt;
+
+#define EXP_HELD_EXT_V2_BYTES      16
+
+static size_t held_ext_size(uint32_t version)
+{
+    return version >= 3 ? sizeof(ExpHeldExt) : version == 2 ? EXP_HELD_EXT_V2_BYTES : 0;
+}
 
 static size_t held_payload_offset(uint32_t version)
 {
-    return sizeof(ExpHeldHeader) + (version >= 2 ? sizeof(ExpHeldExt) : 0);
+    return sizeof(ExpHeldHeader) + held_ext_size(version);
 }
 
 /* Outcome of one offline item. */
@@ -252,7 +272,7 @@ static const char *EXP_REQUESTS_DIRNAME = "express_requests";
  * disk without limit, and one sender must not push out the others. */
 #define EXP_PULL_MAX_BUFFER        (16u * 1024 * 1024)  // unparsed response bytes
 #define EXP_HOLD_MAGIC             0x31485845u            // "EXH1"
-#define EXP_HOLD_VERSION           2u             // writes; version 1 (shipped hold) is still read
+#define EXP_HOLD_VERSION           3u             // writes; versions 1 (shipped hold) and 2 are still read
 #define EXP_HOLD_TTL_SEC           (14 * 24 * 3600)
 #define EXP_HOLD_MAX_ITEMS         256
 #define EXP_HOLD_MAX_BYTES         (8u * 1024 * 1024)
@@ -261,6 +281,8 @@ static const char *EXP_REQUESTS_DIRNAME = "express_requests";
 #define EXP_HOLD_ITEM_MAX_BYTES    (1u * 1024 * 1024)
 #define EXP_INBOX_TTL_SEC          (30 * 24 * 3600)       // only for items the app keeps refusing
 #define EXP_REFUSED_BACKOFF_MAX    3600                   // s, longest wait before a refused item again
+#define EXP_POISON_HANDOUTS        5                      // hand-outs in a row never answered: set aside
+#define EXP_EXPIRE_MIN_REFUSALS    3                      // fewer refusals never expire, however old
 
 #ifdef EXPRESS_TEST_HOOKS
 /* Fault injection for the tests that #include this file. */
@@ -388,6 +410,7 @@ static void load_express_state(ExpressConnector *connector)
 }
 
 static int valid_userid(const char *userid);
+static uint64_t refused_backoff(unsigned refused);
 
 /* Under connector->lock: is the connector being killed? */
 static int connector_stopping(ExpressConnector *connector)
@@ -457,7 +480,7 @@ static ExpHeldItem *hold_item_new(const char *from, uint64_t timestamp,
     it->stored_at = stored_at;
     it->size = size;
     it->hash = hash;
-    it->version = hash ? 2 : 1;
+    it->version = hash ? EXP_HOLD_VERSION : 1;   // a scan sets the file's own
     if (hash)
         snprintf(it->name, sizeof(it->name), "%" PRIu64 "-%" PRIu64 "-%s-%016" PRIx64 ".held",
                  stored_at, timestamp, it->from, hash);
@@ -639,13 +662,21 @@ static void store_purge_expired(ExpressConnector *connector, ExpStore *st)
         again = 0;
         linked_list_iterate(st->items, &iter);
         while (linked_list_iterator_next(&iter, (void **)&cur) == 1) {
-            // A stored_at in the future (the clock was corrected backwards)
-            // counts as now: the item is young, not broken. In the inbox and
-            // the requests only what the application has seen and refused
-            // expires: an app that is not opened for a month loses nothing.
-            uint64_t stored = cur->stored_at > now ? now : cur->stored_at;
-            int expired = !cur->queued && stored + st->ttl < now &&
-                          (st == &connector->hold || cur->refused > 0);
+            // The hold (strangers) expires by age. In the inbox and the
+            // requests only what the application has been given and did not
+            // keep, EXP_EXPIRE_MIN_REFUSALS times or more, expires, counted
+            // from the first time: an app not opened for a month, or a clock
+            // corrected after a single refusal, loses nothing. A time in the
+            // future (the clock was corrected backwards) counts as now.
+            int expired;
+            if (st == &connector->hold) {
+                uint64_t stored = cur->stored_at > now ? now : cur->stored_at;
+                expired = !cur->queued && stored + st->ttl < now;
+            } else {
+                uint64_t first = cur->first_refused_at > now ? now : cur->first_refused_at;
+                expired = !cur->queued && cur->refused >= EXP_EXPIRE_MIN_REFUSALS &&
+                          first && first + st->ttl < now;
+            }
             deref(cur);
             if (expired) {
                 store_drop(connector, st, cur, "expired");
@@ -714,6 +745,102 @@ static void store_write_failed(ExpStore *st, const char *what, const char *path,
     st->write_error_at = now_seconds();
 }
 
+/* The extension as the item has it now. */
+static void item_ext(const ExpHeldItem *it, ExpHeldExt *ext)
+{
+    memset(ext, 0, sizeof(*ext));
+    ext->hash = it->hash;
+    ext->refused = it->answered;
+    ext->handed = it->handed;
+    ext->first_refused_at = it->first_refused_at;
+    ext->last_handed_at = it->last_handed_at;
+}
+
+/*
+ * Write an item's file (current version): to "<name>.tmp", fsync, rename,
+ * fsync the directory. `replacing`: the name may be an existing file of the
+ * same item (an upgrade), which is then never removed on a failure. 0, or
+ * -1 (logged, and kept for the status). Under store_lock.
+ */
+static int store_write_file(ExpressConnector *connector, ExpStore *st, const ExpHeldItem *it,
+                            const uint8_t *payload, size_t size, int replacing)
+{
+    char dir[PATH_MAX];
+    char path[PATH_MAX];
+    char tmp[PATH_MAX];
+    ExpHeldHeader hdr;
+    ExpHeldExt ext;
+    FILE *fp;
+    int rc = 0, err = 0;
+
+    store_dir(connector, st, dir, sizeof(dir));
+    if (!dir[0])
+        return -1;
+
+    if (mkdir(dir, 0700) == 0) {
+        // a new directory: its entry in the data location must be durable too
+        char parent[PATH_MAX];
+        char *slash;
+        snprintf(parent, sizeof(parent), "%s", dir);
+        slash = strrchr(parent, '/');
+        if (slash && slash != parent) {
+            *slash = '\0';
+            sync_dir(parent, 0);
+        }
+    } else if (errno != EEXIST) {
+        store_write_failed(st, "create", dir, errno);
+        return -1;
+    }
+
+    memset(&hdr, 0, sizeof(hdr));
+    hdr.magic = EXP_HOLD_MAGIC;
+    hdr.version = EXP_HOLD_VERSION;
+    hdr.timestamp = it->timestamp;
+    hdr.stored_at = it->stored_at;
+    hdr.size = it->size;
+    strncpy(hdr.from, it->from, sizeof(hdr.from) - 1);
+    item_ext(it, &ext);
+
+    snprintf(path, sizeof(path), "%s/%s", dir, it->name);
+    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+    fp = fopen(tmp, "wb");
+    if (!fp) {
+        store_write_failed(st, "write", tmp, errno);
+        return -1;
+    }
+    if (fwrite(&hdr, sizeof(hdr), 1, fp) != 1 || fwrite(&ext, sizeof(ext), 1, fp) != 1 ||
+        fwrite(payload, 1, size, fp) != size)
+        rc = -1;
+    if (rc == 0 && (fflush(fp) != 0 || sync_fd(fileno(fp), 0) != 0))
+        rc = -1;
+    if (rc != 0)
+        err = errno;
+    if (fclose(fp) != 0 && rc == 0) {
+        rc = -1;
+        err = errno;
+    }
+    if (rc == 0 && rename(tmp, path) != 0) {
+        rc = -1;
+        err = errno;
+    }
+    if (rc == 0 && sync_dir(dir, 0) != 0) {
+        // renamed, but the rename may not survive a power loss: not kept yet
+        rc = -1;
+        err = errno;
+        if (!replacing)
+            unlink(path);
+    }
+    if (rc != 0) {
+        store_write_failed(st, "store", path, err);
+        unlink(tmp);
+        return -1;
+    }
+
+    st->write_errno = 0;
+    st->dirty = 1;
+    return 0;
+}
+
 /*
  * Keep an offline message on disk. EXP_ITEM_OK: kept (or it already was:
  * *stored is then that item); EXP_ITEM_SKIP: deliberately not kept, which is
@@ -726,13 +853,7 @@ static int store_put(ExpressConnector *connector, ExpStore *st, const char *from
                      ExpHeldItem **stored)
 {
     char dir[PATH_MAX];
-    char path[PATH_MAX];
-    char tmp[PATH_MAX];
-    ExpHeldHeader hdr;
-    ExpHeldExt ext;
     ExpHeldItem *it;
-    FILE *fp;
-    int rc = 0, err = 0;
 
     if (stored)
         *stored = NULL;
@@ -778,70 +899,10 @@ static int store_put(ExpressConnector *connector, ExpStore *st, const char *from
     if (!it)
         return CARRIER_EXPRESS_ERROR(ERROR_OUT_OF_MEMORY);
 
-    if (mkdir(dir, 0700) == 0) {
-        // a new directory: its entry in the data location must be durable too
-        char parent[PATH_MAX];
-        char *slash;
-        snprintf(parent, sizeof(parent), "%s", dir);
-        slash = strrchr(parent, '/');
-        if (slash && slash != parent) {
-            *slash = '\0';
-            sync_dir(parent, 0);
-        }
-    } else if (errno != EEXIST) {
-        store_write_failed(st, "create", dir, errno);
+    if (store_write_file(connector, st, it, payload, size, 0) < 0) {
         deref(it);
         return CARRIER_EXPRESS_ERROR(ERROR_WRONG_STATE);
     }
-
-    memset(&hdr, 0, sizeof(hdr));
-    hdr.magic = EXP_HOLD_MAGIC;
-    hdr.version = EXP_HOLD_VERSION;
-    hdr.timestamp = it->timestamp;
-    hdr.stored_at = it->stored_at;
-    hdr.size = it->size;
-    strncpy(hdr.from, it->from, sizeof(hdr.from) - 1);
-    memset(&ext, 0, sizeof(ext));
-    ext.hash = hash;
-
-    snprintf(path, sizeof(path), "%s/%s", dir, it->name);
-    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
-    fp = fopen(tmp, "wb");
-    if (!fp) {
-        store_write_failed(st, "write", tmp, errno);
-        deref(it);
-        return CARRIER_EXPRESS_ERROR(ERROR_WRONG_STATE);
-    }
-    if (fwrite(&hdr, sizeof(hdr), 1, fp) != 1 || fwrite(&ext, sizeof(ext), 1, fp) != 1 ||
-        fwrite(payload, 1, size, fp) != size)
-        rc = -1;
-    if (rc == 0 && (fflush(fp) != 0 || sync_fd(fileno(fp), 0) != 0))
-        rc = -1;
-    if (rc != 0)
-        err = errno;
-    if (fclose(fp) != 0 && rc == 0) {
-        rc = -1;
-        err = errno;
-    }
-    if (rc == 0 && rename(tmp, path) != 0) {
-        rc = -1;
-        err = errno;
-    }
-    if (rc == 0 && sync_dir(dir, 0) != 0) {
-        // renamed, but the rename may not survive a power loss: not kept yet
-        rc = -1;
-        err = errno;
-        unlink(path);
-    }
-    if (rc != 0) {
-        store_write_failed(st, "store", path, err);
-        unlink(tmp);
-        deref(it);
-        return CARRIER_EXPRESS_ERROR(ERROR_WRONG_STATE);
-    }
-
-    st->write_errno = 0;
-    st->dirty = 1;
     if (stored)
         *stored = it;   // the index keeps it alive
     store_index_insert(st, it);
@@ -886,13 +947,14 @@ static int read_item_header(FILE *fp, const ExpStore *st, ExpHeldHeader *hdr, Ex
     if (n != sizeof(*hdr))
         return ferror(fp) ? -1 : 0;
     hdr->from[sizeof(hdr->from) - 1] = '\0';
-    if (hdr->magic != EXP_HOLD_MAGIC || (hdr->version != 1 && hdr->version != 2) ||
+    if (hdr->magic != EXP_HOLD_MAGIC || hdr->version < 1 || hdr->version > EXP_HOLD_VERSION ||
         hdr->size == 0 || hdr->size > st->item_max || !hdr->from[0] ||
         strlen(hdr->from) > CARRIER_MAX_ID_LEN || !valid_userid(hdr->from))
         return 0;
     if (hdr->version >= 2) {
-        n = fread(ext, 1, sizeof(*ext), fp);
-        if (n != sizeof(*ext))
+        size_t want = held_ext_size(hdr->version);
+        n = fread(ext, 1, want, fp);
+        if (n != want)
             return ferror(fp) ? -1 : 0;
         if (!ext->hash)
             return 0;
@@ -900,24 +962,40 @@ static int read_item_header(FILE *fp, const ExpStore *st, ExpHeldHeader *hdr, Ex
     return 1;
 }
 
-/* Count one more refusal in the item's file (version 2), so it survives a
- * restart; best effort. Under store_lock. */
-static void store_note_refusal(ExpressConnector *connector, ExpStore *st, ExpHeldItem *it)
+/* Write the item's counters into its file (version 3), in place. 0, or -1
+ * (logged). Under store_lock. */
+static int store_write_ext(ExpressConnector *connector, ExpStore *st, ExpHeldItem *it)
 {
     char path[PATH_MAX];
-    uint32_t refused = it->refused;
+    ExpHeldExt ext;
+    ssize_t n;
     int fd;
 
-    if (it->version < 2)
-        return;
+    if (it->version < 3)
+        return -1;
     store_item_path(connector, st, it, path, sizeof(path));
-    if (!path[0] || (fd = open(path, O_WRONLY)) < 0)
-        return;
-    if (pwrite(fd, &refused, sizeof(refused),
-               (off_t)(sizeof(ExpHeldHeader) + offsetof(ExpHeldExt, refused))) != sizeof(refused))
-        vlogW("Express: could not count the refusal in %s: %s", path, strerror(errno));
+    if (!path[0] || (fd = open(path, O_WRONLY)) < 0) {
+        vlogW("Express: could not update %s: %s", it->name, strerror(errno));
+        return -1;
+    }
+    item_ext(it, &ext);
+    n = pwrite(fd, &ext, sizeof(ext), (off_t)sizeof(ExpHeldHeader));
+    if (n != (ssize_t)sizeof(ext))
+        vlogW("Express: could not update %s: %s", path, strerror(errno));
     close(fd);
+    return n == (ssize_t)sizeof(ext) ? 0 : -1;
 }
+
+/* When a refused item may go out again. A wait longer than the longest
+ * backoff can only come from a clock moved backwards since: cut it to that
+ * (and keep it cut). */
+static uint64_t item_next_try(ExpHeldItem *it, uint64_t now)
+{
+    if (it->next_try > now + EXP_REFUSED_BACKOFF_MAX)
+        it->next_try = now + EXP_REFUSED_BACKOFF_MAX;
+    return it->next_try;
+}
+
 
 /*
  * Index the files of the store's directory that are not indexed yet: all of
@@ -974,7 +1052,12 @@ static void store_scan(ExpressConnector *connector, ExpStore *st)
                            hdr.version >= 2 ? ext.hash : 0);
         if (!it)
             break;
+        it->version = hdr.version;
         it->refused = ext.refused;
+        it->answered = ext.refused;
+        it->handed = ext.handed;
+        it->first_refused_at = ext.first_refused_at;
+        it->last_handed_at = ext.last_handed_at;
         if (strcmp(it->name, de->d_name) != 0) {
             // header and file name disagree: not something we wrote
             store_quarantine_file(st, path, "not matching its header");
@@ -987,6 +1070,39 @@ static void store_scan(ExpressConnector *connector, ExpStore *st)
             unlink(path);
             deref(it);
             continue;
+        }
+        if (it->handed > it->refused) {
+            /*
+             * Handed out and never answered: the process ended while the
+             * application had it. Once is an ordinary kill (it goes out
+             * again at once, behind new messages); every further time in a
+             * row it counts as a refusal (backoff from the last hand-out,
+             * and the TTL); after EXP_POISON_HANDOUTS the application most
+             * likely crashes on it, so it is set aside, never deleted.
+             */
+            unsigned unanswered = it->handed - it->refused;
+            uint64_t now = now_seconds();
+            uint64_t last = it->last_handed_at > now ? now : it->last_handed_at;
+
+            if (unanswered >= EXP_POISON_HANDOUTS) {
+                vlogE("Express: %s message from %s ts=%" PRIu64 " was handed out %u times in a row "
+                      "and never answered: the application may crash on it",
+                      st->label, it->from, it->timestamp, unanswered);
+                store_quarantine_file(st, path, "set aside after hand-outs never answered");
+                st->poisoned++;
+                deref(it);
+                continue;
+            }
+            vlogW("Express: %s message from %s ts=%" PRIu64 " was handed out %u time(s) in a row "
+                  "without an answer", st->label, it->from, it->timestamp, unanswered);
+            it->refused = it->handed;          // an answer (taken or refused) ends the run
+            if (!it->first_refused_at)
+                it->first_refused_at = last ? last : now;
+            it->next_try = last + refused_backoff(it->refused - 1);
+        } else if (it->refused) {
+            uint64_t now = now_seconds();
+            uint64_t last = it->last_handed_at > now ? now : it->last_handed_at;
+            it->next_try = last + refused_backoff(it->refused);
         }
         if (st->capped &&
             (st->count >= EXP_HOLD_MAX_ITEMS || st->bytes + it->size > EXP_HOLD_MAX_BYTES)) {
@@ -1132,9 +1248,10 @@ static int valid_userid(const char *userid)
 /* May this stored item go to the application now? Not while it is there
  * already, nor while a refusal's backoff runs (a node serving it again
  * does not cut that short). */
-static int item_due(const ExpHeldItem *it)
+static int item_due(ExpHeldItem *it)
 {
-    return !it->queued && (!it->refused || it->next_try <= now_seconds());
+    uint64_t now = now_seconds();
+    return !it->queued && (!it->refused || item_next_try(it, now) <= now);
 }
 
 static void store_hand_out(ExpressConnector *connector, ExpStore *st, ExpHeldItem *it,
@@ -1143,6 +1260,11 @@ static void store_hand_out(ExpressConnector *connector, ExpStore *st, ExpHeldIte
     char token[sizeof(it->name) + 3];
 
     snprintf(token, sizeof(token), "%c/%s", st->tag, it->name);
+    // On disk before the application sees it: if the application dies on
+    // it, the next run finds a hand-out never answered (see store_scan).
+    it->handed++;
+    it->last_handed_at = now_seconds();
+    store_write_ext(connector, st, it);
     it->queued = 1;
     connector->delivered++;
     if (st->requests)
@@ -1808,6 +1930,38 @@ static int postmsg_runner(ExpTasklet *base)
  * the application has answered (see express_offline_message_done). */
 #define EXP_RELEASE_MAX_BYTES      (32u * 1024 * 1024)
 
+/* Rewrite an older (version 1 or 2) item as the current version, same
+ * content and counters; the old file goes once the new one is durable. 0,
+ * or -1 (the old file and entry are untouched). Under store_lock. */
+static int store_upgrade(ExpressConnector *connector, ExpStore *st, ExpHeldItem *old,
+                         const uint8_t *payload, uint64_t hash)
+{
+    char oldpath[PATH_MAX];
+    ExpHeldItem *it;
+
+    it = hold_item_new(old->from, old->timestamp, old->stored_at, old->size, hash);
+    if (!it)
+        return -1;
+    it->refused = old->refused;
+    it->answered = old->answered;
+    it->handed = old->handed;
+    it->first_refused_at = old->first_refused_at;
+    it->last_handed_at = old->last_handed_at;
+    it->next_try = old->next_try;
+    if (store_write_file(connector, st, it, payload, old->size, 1) < 0) {
+        deref(it);
+        return -1;
+    }
+    store_item_path(connector, st, old, oldpath, sizeof(oldpath));
+    if (strcmp(old->name, it->name) != 0 && oldpath[0])
+        unlink(oldpath);
+    vlogI("Express: %s file %s rewritten as version %u (%s)", st->label, old->name,
+          EXP_HOLD_VERSION, it->name);
+    store_forget(st, old);
+    store_index_insert(st, it);
+    return 0;
+}
+
 static uint32_t release_max_bytes(void)
 {
 #ifdef EXPRESS_TEST_HOOKS
@@ -1884,7 +2038,7 @@ static void store_release(ExpressConnector *connector, ExpStore *st)
                     continue;
                 if ((pass == 0) != (cur->refused == 0))
                     continue;
-                if (pass == 1 && cur->next_try > now)
+                if (pass == 1 && item_next_try(cur, now) > now)
                     continue;                   // still backing off
                 if (!st->requests && !carrier_is_friend(connector->carrier, cur->from)) {
                     if (st == &connector->hold)
@@ -1938,6 +2092,19 @@ static void store_release(ExpressConnector *connector, ExpStore *st)
                 }
                 fclose(fp);
 
+                if (plain_size > 0 && cur->version < EXP_HOLD_VERSION) {
+                    // An older file has no hand-out counter: rewrite it as
+                    // the current version first (same content), then go on
+                    // with the new entry. If that fails, hand it out anyway.
+                    uint64_t hash = cur->hash ? cur->hash :
+                        content_hash(st->requests ? crypted : plain, (size_t)plain_size);
+                    if (store_upgrade(connector, st, cur, crypted, hash) == 0) {
+                        free(crypted);
+                        free(plain);
+                        again = 1;
+                        break;   // the list changed under the iterator; restart
+                    }
+                }
                 if (plain_size > 0) {
                     if (st == &connector->hold)
                         vlogI("Express: held message from %s ts=%" PRIu64 " handed out, sender is a friend now",
@@ -2605,11 +2772,19 @@ void express_offline_message_done(ExpressConnector *connector, const char *item,
         store_drop(connector, st, it, "taken by the application");
     } else {
         uint64_t wait;
+        uint64_t now = now_seconds();
         connector->refused++;
         it->refused++;
+        if (!it->first_refused_at)
+            it->first_refused_at = now;
+        // an answer: the hand-outs before it were answered, the run of
+        // unanswered ones (see store_scan) starts again
+        if (it->refused < it->handed)
+            it->refused = it->handed;
+        it->answered = it->refused;
         wait = refused_backoff(it->refused);
-        it->next_try = now_seconds() + wait;
-        store_note_refusal(connector, st, it);
+        it->next_try = now + wait;
+        store_write_ext(connector, st, it);
         vlogW("Express: the application did not keep the message from %s ts=%" PRIu64
               " (%u time(s)); kept, handed out again in %" PRIu64 " s or later",
               it->from, it->timestamp, it->refused, wait);
@@ -2628,7 +2803,7 @@ void express_offline_message_done(ExpressConnector *connector, const char *item,
             while (linked_list_iterator_next(&iter, (void **)&cur) == 1) {
                 if (cur->queued)
                     queued++;
-                else if (!cur->refused || cur->next_try <= now)
+                else if (!cur->refused || item_next_try(cur, now) <= now)
                     waiting++;
                 deref(cur);
             }
@@ -2677,6 +2852,10 @@ static void append_store_problems(char *buf, size_t len, size_t *off, const ExpS
     }
     if (st->quarantined)
         EXP_STATUS_APPEND(buf, len, off, "%u %s file(s) set aside as *.bad\n", st->quarantined, st->label);
+    if (st->poisoned)
+        EXP_STATUS_APPEND(buf, len, off, "ERROR: %u %s message(s) set aside after %d hand-outs never answered "
+                          "(the app may crash on them): kept as *.bad\n",
+                          st->poisoned, st->label, EXP_POISON_HANDOUTS);
 }
 
 int express_get_status(ExpressConnector *connector, char *buf, size_t len)
