@@ -1362,7 +1362,7 @@ static void carrier_destroy(void *argv)
 }
 
 static void notify_offmsg_received(Carrier *w, const char *, const uint8_t *, size_t, uint64_t, const char *);
-static void notify_offreq_received(Carrier *w, const char *, const uint8_t *, size_t, uint64_t);
+static void notify_offreq_received(Carrier *w, const char *, const uint8_t *, size_t, uint64_t, const char *);
 static void notify_offreceipt_received(Carrier *w, const char *, ExpressMessageType, uint32_t, int);
 Carrier *carrier_new(const CarrierOptions *opts, CarrierCallbacks *callbacks,
                  void *context)
@@ -4592,17 +4592,20 @@ static void handle_offline_friend_request_cb(EventBase *base, Carrier *w)
     ssize_t len;
 
     len = base58_decode(event->from, strlen(event->from), pubkey, sizeof(pubkey));
-    if (len != (ssize_t)sizeof(pubkey)) {
+    if (len != (ssize_t)sizeof(pubkey))
         vlogE("Carrier: Base8 decode offline friend request failed.", event->from);
-        return;
-    }
+    else
+        carrier_notify_friend_request(pubkey, event->data, event->length, w);
 
-    carrier_notify_friend_request(pubkey, event->data, event->length, w);
+    // Handed to the application (or never valid): the Express copy goes. A
+    // core killed before this ran answers nothing: the next run hands it out.
+    if (event->item[0] && w->connector)
+        express_offline_message_done(w->connector, event->item, true);
 }
 
 static void notify_offreq_received(Carrier *w, const char *from,
                                    const uint8_t *greeting, size_t len,
-                                   uint64_t timestamp)
+                                   uint64_t timestamp, const char *item)
 {
     OfflineEvent *event;
 
@@ -4612,8 +4615,16 @@ static void notify_offreq_received(Carrier *w, const char *from,
     assert(len);
 
     event = rc_zalloc(sizeof(OfflineEvent) + len, NULL);
-    if (event) {
+    if (!event) {
+        // still on disk: handed out again later
+        if (item && w->connector)
+            express_offline_message_done(w->connector, item, false);
+        return;
+    }
+    {
         strcpy(event->from, from);
+        if (item)
+            strncpy(event->item, item, sizeof(event->item) - 1);
         event->timestamp = timestamp;
         event->length = len;
         memcpy(event->data, greeting, len);

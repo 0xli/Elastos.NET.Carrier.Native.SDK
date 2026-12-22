@@ -38,10 +38,13 @@ typedef enum {
 } ExpressMessageType;
 
 typedef struct ExpConnector     ExpressConnector;
+/* An offline friend request, kept on disk until the carrier has handed it
+ * to the application: `item` names the copy; answer with
+ * express_offline_message_done(). */
 typedef void (*ExpressOnRecvCallback)(Carrier *carrier,
                                       const char *from,
                                       const uint8_t *data, size_t size,
-                                      uint64_t timestamp);
+                                      uint64_t timestamp, const char *item);
 /* An offline message from a friend, kept on disk until the application has
  * it: `item` names the copy; answer with express_offline_message_done(). */
 typedef void (*ExpressOnMsgCallback)(Carrier *carrier,
