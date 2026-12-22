@@ -70,10 +70,16 @@ static int g_nmsgs;
 static Delivered g_reqs[2048];
 static int g_nreqs;
 
+static volatile int g_request_die;   // section 10: the process dies in the request callback
+
 static void on_request(Carrier *w, const char *userid, const CarrierUserInfo *info,
                        const char *hello, void *ctx)
 {
     (void)w; (void)info; (void)ctx;
+    if (g_request_die) {
+        usleep(300000);
+        _exit(0);
+    }
     pthread_mutex_lock(&g_lock);
     if (g_nreqs < (int)(sizeof(g_reqs) / sizeof(g_reqs[0]))) {
         strncpy(g_reqs[g_nreqs].from, userid, CARRIER_MAX_ID_LEN);
@@ -610,14 +616,39 @@ static int dir_files(const char *dirname)
     d = opendir(dir);
     if (!d)
         return 0;
-    while ((de = readdir(d)) != NULL)
-        if (strstr(de->d_name, ".held"))
+    while ((de = readdir(d)) != NULL) {
+        size_t l = strlen(de->d_name);
+        if (l > 5 && strcmp(de->d_name + l - 5, ".held") == 0)   // not *.held.bad, not *.tmp
             n++;
+    }
     closedir(d);
     return n;
 }
 
 static int inbox_files(void) { return dir_files(EXP_INBOX_DIRNAME); }
+
+static int request_files(void) { return dir_files(EXP_REQUESTS_DIRNAME); }
+
+/* Files ending in `suffix` (".bad") in a store directory. */
+static int dir_files_ending(const char *dirname, const char *suffix)
+{
+    char dir[PATH_MAX];
+    DIR *d;
+    struct dirent *de;
+    int n = 0;
+    size_t sl = strlen(suffix);
+    snprintf(dir, sizeof(dir), "%s/%s", g_data_dir, dirname);
+    d = opendir(dir);
+    if (!d)
+        return 0;
+    while ((de = readdir(d)) != NULL) {
+        size_t l = strlen(de->d_name);
+        if (l > sl && strcmp(de->d_name + l - sl, suffix) == 0)
+            n++;
+    }
+    closedir(d);
+    return n;
+}
 
 static int hold_files(void) { return dir_files(EXP_HOLD_DIRNAME); }
 #endif
@@ -1043,6 +1074,8 @@ static int inbox_settle(int n, int timeout_ms)
 
 typedef struct { ExpPullTasklet task; int rc; } RunnerArg;
 
+static void backoff_passed(void);
+
 static void test_inbox(void)
 {
     Body b;
@@ -1092,6 +1125,7 @@ static void test_inbox(void)
           f.task.last_timestamp == t0 + 2,
           "refused: still on disk (%d file), the pull is acknowledged past it", inbox_files());
     g_offline_mode = OFFLINE_TAKE;
+    backoff_passed();   // a refused item waits (1 min, growing) before it is handed out again
     test_express_enqueue_hold_release(conn());
     settle(2, 0, 3000);
     CHECK(msgs_count() == 2 && strcmp(g_msgs[1].text, "inbox-refused-once") == 0 && g_msgs[1].ts == t0 + 2,
@@ -1170,7 +1204,7 @@ static void test_inbox(void)
         other.items = linked_list_create(0, NULL);
         other.count = 0;
         other.bytes = 0;
-        rc = store_put(conn(), &other, g_friend.userid, t0 + 20, payload, plen, NULL);
+        rc = store_put(conn(), &other, g_friend.userid, t0 + 20, content_hash((const uint8_t *)"x", 1), payload, plen, NULL);
         deref(other.items);
         free(payload);
         CHECK(rc == EXP_ITEM_OK && inbox_files() == 1 && inbox_count(NULL) == 0,
@@ -1226,6 +1260,428 @@ static void test_inbox(void)
 }
 #endif
 
+#ifndef OLD_EXPRESS
+/* ---- section 10 helpers ----------------------------------------------- */
+
+/* Write a message into the inbox directory as another core would: on disk,
+ * not in this core's index (the next release finds it). */
+static void put_unindexed(const Identity *sender, const char *text, uint64_t ts)
+{
+    ExpStore other;
+    uint8_t *payload;
+    size_t plen = friend_payload(&payload, sender, text);
+    Packet *cp = packet_create(PACKET_TYPE_MESSAGE, NULL);
+    uint8_t *packet;
+    size_t pl = 0;
+
+    packet_set_raw_data(cp, text, strlen(text));
+    packet = packet_encode(cp, &pl);
+    packet_free(cp);
+    pthread_mutex_lock(&conn()->store_lock);
+    other = conn()->inbox;
+    other.items = linked_list_create(0, NULL);
+    other.count = 0;
+    other.bytes = 0;
+    store_put(conn(), &other, sender->userid, ts, content_hash(packet, pl), payload, plen, NULL);
+    deref(other.items);
+    pthread_mutex_unlock(&conn()->store_lock);
+    free(packet);
+    free(payload);
+}
+
+/* Make every refused item due now (its backoff has passed). */
+static void backoff_passed(void)
+{
+    linked_list_iterator_t it;
+    ExpHeldItem *cur;
+    pthread_mutex_lock(&conn()->store_lock);
+    linked_list_iterate(conn()->inbox.items, &it);
+    while (linked_list_iterator_next(&it, (void **)&cur) == 1) {
+        cur->next_try = 0;
+        deref(cur);
+    }
+    pthread_mutex_unlock(&conn()->store_lock);
+}
+
+/* The (only) inbox file's path. */
+static int inbox_file_path(char *path, size_t len)
+{
+    char dir[PATH_MAX];
+    DIR *d;
+    struct dirent *de;
+    int n = 0;
+    snprintf(dir, sizeof(dir), "%s/%s", g_data_dir, EXP_INBOX_DIRNAME);
+    d = opendir(dir);
+    if (!d)
+        return 0;
+    while ((de = readdir(d)) != NULL)
+        if (strlen(de->d_name) > 5 && strcmp(de->d_name + strlen(de->d_name) - 5, ".held") == 0) {
+            snprintf(path, len, "%s/%s", dir, de->d_name);
+            n++;
+        }
+    closedir(d);
+    return n;
+}
+
+static void release_and_wait(int ms)
+{
+    test_express_enqueue_hold_release(conn());
+    usleep(ms * 1000);
+}
+
+static int offline_calls_settled(int timeout_ms)
+{
+    int last = -1, quiet = 0, waited = 0;
+    while (quiet < 600 && waited < timeout_ms) {
+        int c = g_offline_calls;
+        if (c == last)
+            quiet += 50;
+        else
+            quiet = 0;
+        last = c;
+        usleep(50000);
+        waited += 50;
+    }
+    return g_offline_calls;
+}
+
+/* 10. the review of the durable inbox */
+static void test_review(void)
+{
+    Body b;
+    Feed f;
+    uint64_t t0 = next_ts_round();
+    char path[PATH_MAX], status[2048];
+    pid_t pid;
+    int wstatus = 0, i, calls;
+
+    printf("\n== 10. inbox review: refusals, transient errors, TTL, sync, requests, same timestamp\n");
+    stop_carrier();
+    g_use_offline_cb = 1;
+    g_offline_mode = OFFLINE_TAKE;
+    start_carrier();
+    usleep(200000);
+
+    /* -- 1. an app that refuses everything, more than one release's worth -- */
+    {
+        static char big[3][12 * 1024 * 1024 + 1];
+        reset_counts();
+        g_offline_calls = 0;
+        g_offline_mode = OFFLINE_REFUSE;
+        for (i = 0; i < 3; i++) {
+            memset(big[i], 'a' + i, sizeof(big[i]) - 1);
+            big[i][sizeof(big[i]) - 1] = '\0';
+            put_unindexed(&g_friend, big[i], t0 + 1 + i);   // 3 x 12 MB, more than the 32 MB a release hands out
+        }
+        CHECK(inbox_files() == 3 && inbox_count(NULL) == 0, "1: 3 x 12 MB messages on disk, not handed out yet");
+        test_express_enqueue_hold_release(conn());
+        calls = offline_calls_settled(8000);
+        CHECK(calls == 3 && inbox_count(NULL) == 3 && inbox_files() == 3,
+              "1: the app refuses all: each handed out once (%d calls), all kept, no spinning", calls);
+        usleep(1500000);
+        CHECK(g_offline_calls == 3, "1: still %d calls 1.5 s later (the old core re-released at once, forever)", g_offline_calls);
+
+        // a newer message still gets through while the refused ones back off
+        put_unindexed(&g_friend, "newer-than-the-refused", t0 + 10);
+        g_offline_mode = OFFLINE_TAKE;
+        test_express_enqueue_hold_release(conn());
+        calls = offline_calls_settled(5000);
+        CHECK(calls == 4 && msgs_count() == 4 && strcmp(g_msgs[3].text, "newer-than-the-refused") == 0 &&
+              inbox_count(NULL) == 3,
+              "1: a new message is handed out first and taken; the refused ones wait for their backoff (%d calls)", calls);
+
+        // backoff over, the app takes them again: all three, across releases
+        backoff_passed();
+        test_express_enqueue_hold_release(conn());
+        CHECK(inbox_settle(0, 20000) == 0 && inbox_files() == 0,
+              "1: after the backoff they are handed out again and taken (%d calls), inbox empty", g_offline_calls);
+        CHECK(refused_backoff(1) == 60 && refused_backoff(2) == 120 && refused_backoff(7) == 3600 &&
+              refused_backoff(40) == 3600, "1: backoff 1, 2, 4... minutes, at most an hour");
+    }
+
+    /* -- 2. a file that can not be opened right now is kept -- */
+    {
+        reset_counts();
+        g_offline_mode = OFFLINE_REFUSE;
+        body_init(&b);
+        add_item_M(&b, &g_friend, "kept-through-eacces", t0 + 20);
+        body_terminator(&b);
+        feed_init(&f, &b, 0);
+        feed(&f);
+        settle(1, 0, 3000);
+        body_free(&b);
+        usleep(200000);
+        CHECK(inbox_file_path(path, sizeof(path)) == 1 && chmod(path, 0) == 0,
+              "2: a refused message on disk, made unreadable (EACCES)");
+        g_offline_mode = OFFLINE_TAKE;
+        backoff_passed();
+        release_and_wait(500);
+        CHECK(msgs_count() == 1 && inbox_count(NULL) == 1 && access(path, F_OK) == 0,
+              "2: the release can not open it: still indexed and on disk (the old core unlinked it)");
+        chmod(path, 0600);
+        backoff_passed();
+        test_express_enqueue_hold_release(conn());
+        settle(2, 0, 3000);
+        CHECK(msgs_count() == 2 && strcmp(g_msgs[1].text, "kept-through-eacces") == 0 &&
+              inbox_settle(0, 2000) == 0 && inbox_files() == 0,
+              "2: readable again: delivered and taken");
+
+        // another core's file, unreadable when this core first scans it
+        reset_counts();
+        put_unindexed(&g_friend, "scanned-through-eacces", t0 + 21);
+        inbox_file_path(path, sizeof(path));
+        chmod(path, 0);
+        release_and_wait(500);
+        CHECK(msgs_count() == 0 && access(path, F_OK) == 0 && dir_files_ending(EXP_INBOX_DIRNAME, ".bad") == 0,
+              "2: an unreadable file at scan: skipped, kept, not set aside");
+        chmod(path, 0600);
+        test_express_enqueue_hold_release(conn());
+        settle(1, 0, 3000);
+        CHECK(msgs_count() == 1 && inbox_settle(0, 2000) == 0, "2: readable again: found and delivered");
+
+        // a file that is provably not ours: set aside as .bad, never unlinked
+        reset_counts();
+        g_offline_mode = OFFLINE_REFUSE;
+        body_init(&b);
+        add_item_M(&b, &g_friend, "cut-short-on-disk", t0 + 22);
+        body_terminator(&b);
+        feed_init(&f, &b, 0);
+        feed(&f);
+        settle(1, 0, 3000);
+        body_free(&b);
+        usleep(200000);
+        inbox_file_path(path, sizeof(path));
+        CHECK(truncate(path, (off_t)held_payload_offset(2) + 4) == 0, "2: an indexed file cut short (EOF inside the payload)");
+        backoff_passed();
+        release_and_wait(500);
+        CHECK(inbox_count(NULL) == 0 && inbox_files() == 0 && dir_files_ending(EXP_INBOX_DIRNAME, ".bad") == 1 &&
+              msgs_count() == 1,
+              "2: set aside as *.bad, not delivered, not deleted");
+        g_offline_mode = OFFLINE_TAKE;
+    }
+
+    /* -- 3. TTL: only what the app saw and refused expires; clock skew -- */
+    {
+        reset_counts();
+        put_unindexed(&g_friend, "never-seen-for-a-month", t0 + 30);
+        express_test_clock_offset = 31 * 24 * 3600;
+        test_express_enqueue_hold_release(conn());
+        settle(1, 0, 3000);
+        CHECK(msgs_count() == 1 && strcmp(g_msgs[0].text, "never-seen-for-a-month") == 0 && inbox_settle(0, 2000) == 0,
+              "3: an app not opened for 31 days still gets a message it never saw");
+        express_test_clock_offset = 0;
+
+        reset_counts();
+        g_offline_mode = OFFLINE_REFUSE;
+        body_init(&b);
+        add_item_M(&b, &g_friend, "refused-for-a-month", t0 + 31);
+        body_terminator(&b);
+        feed_init(&f, &b, 0);
+        feed(&f);
+        settle(1, 0, 3000);
+        body_free(&b);
+        usleep(200000);
+        express_test_clock_offset = 31 * 24 * 3600;
+        backoff_passed();
+        release_and_wait(500);
+        CHECK(msgs_count() == 1 && inbox_count(NULL) == 0 && inbox_files() == 0,
+              "3: one the app refused and kept refusing for 31 days expires");
+        express_test_clock_offset = 0;
+
+        // stored "in the future": the clock was then corrected back two days
+        reset_counts();
+        express_test_clock_offset = 2 * 24 * 3600;
+        put_unindexed(&g_friend, "stored-in-the-future", t0 + 32);
+        express_test_clock_offset = 0;
+        test_express_enqueue_hold_release(conn());
+        settle(1, 0, 3000);
+        usleep(300000);
+        backoff_passed();
+        release_and_wait(500);
+        CHECK(msgs_count() == 2 && inbox_count(NULL) == 1 && inbox_files() == 1,
+              "3: a stored_at 2 days ahead is young, not expired: refused, kept, handed out again");
+        g_offline_mode = OFFLINE_TAKE;
+        backoff_passed();
+        test_express_enqueue_hold_release(conn());
+        CHECK(inbox_settle(0, 3000) == 0 && inbox_files() == 0, "3: then taken");
+    }
+
+    /* -- 4. directory sync after rename; one device flush before acknowledging -- */
+    {
+        unsigned syncs = express_test_dir_syncs, barriers = express_test_barriers;
+        char dir[PATH_MAX], moved[PATH_MAX];
+        int brc;
+
+        reset_counts();
+        body_init(&b);
+        add_item_M(&b, &g_friend, "synced", t0 + 40);
+        body_terminator(&b);
+        feed_init(&f, &b, 0);
+        feed(&f);
+        settle(1, 0, 3000);
+        body_free(&b);
+        CHECK(express_test_dir_syncs == syncs + 1 && conn()->inbox.dirty,
+              "4: the directory is synced after the rename (%u), a flush is owed", express_test_dir_syncs - syncs);
+        pthread_mutex_lock(&conn()->store_lock);
+        brc = store_barrier(conn());
+        pthread_mutex_unlock(&conn()->store_lock);
+        CHECK(brc == 0 && express_test_barriers == barriers + 1 && !conn()->inbox.dirty,
+              "4: store_barrier flushes the written store once (F_FULLFSYNC on Apple)");
+
+        // a flush that fails: the runner must not acknowledge; shown in the status
+        snprintf(dir, sizeof(dir), "%s/%s", g_data_dir, EXP_INBOX_DIRNAME);
+        snprintf(moved, sizeof(moved), "%s.away", dir);
+        pthread_mutex_lock(&conn()->store_lock);
+        conn()->inbox.dirty = 1;
+        rename(dir, moved);
+        brc = store_barrier(conn());
+        rename(moved, dir);
+        pthread_mutex_unlock(&conn()->store_lock);
+        test_express_get_status(conn(), status, sizeof(status));
+        CHECK(brc < 0 && conn()->inbox.write_errno != 0 && strstr(status, "ERROR: the inbox can not be written"),
+              "4/8: a failed flush says so (not acknowledged) and the status shows it:\n%s", status);
+        pthread_mutex_lock(&conn()->store_lock);
+        brc = store_barrier(conn());
+        conn()->inbox.write_errno = 0;
+        pthread_mutex_unlock(&conn()->store_lock);
+        CHECK(brc == 0, "4: the next flush works");
+    }
+
+    /* -- 5. an offline friend request survives a death after the pull -- */
+    {
+        Identity asker;
+        identity_new(&asker);
+        reset_counts();
+        stop_carrier();
+        fflush(stdout);
+        pid = fork();
+        if (pid == 0) {
+            g_request_die = 1;
+            start_carrier();
+            usleep(200000);
+            body_init(&b);
+            add_item_R(&b, &asker, "hello-after-death", t0 + 50, NULL);
+            body_terminator(&b);
+            feed_init(&f, &b, 0);
+            feed(&f);
+            sleep(5);
+            _exit(f.task.last_timestamp == t0 + 50 ? 3 : 4);   // the callback was not reached
+        }
+        waitpid(pid, &wstatus, 0);
+        CHECK(WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0,
+              "5: child pulled a friend request and died in the app's callback (exit %d)", WEXITSTATUS(wstatus));
+        CHECK(request_files() == 1, "5: the request is on disk after the death (%d file)", request_files());
+        start_carrier();
+        settle(0, 1, 5000);
+        CHECK(reqs_count() == 1 && strcmp(g_reqs[0].from, asker.userid) == 0 &&
+              strcmp(g_reqs[0].text, "hello-after-death") == 0,
+              "5: after restart the request is delivered from disk");
+        {
+            int waited = 0;
+            while (request_files() != 0 && waited < 2000) { usleep(20000); waited += 20; }
+        }
+        CHECK(request_files() == 0, "5: and its copy is gone once handed over");
+
+        // a request that can not be written stops the pull before it
+        reset_counts();
+        express_test_fail_requests = 1;
+        body_init(&b);
+        add_item_M(&b, &g_friend, "before-the-request", t0 + 51);
+        add_item_R(&b, &asker, "unwritable", t0 + 52, NULL);
+        body_terminator(&b);
+        feed_init(&f, &b, 0);
+        feed(&f);
+        settle(1, 0, 2000);
+        CHECK(f.ret == 0 && f.task.last_timestamp == t0 + 51 && reqs_count() == 0 && request_files() == 0,
+              "5: request write fails: transfer aborted, watermark stays before it");
+        express_test_fail_requests = 0;
+        body_free(&b);
+        inbox_settle(0, 2000);
+    }
+
+    /* -- 6. two different messages, one sender, one microsecond, two nodes -- */
+    {
+        Body b2;
+        Feed f2;
+        reset_counts();
+        g_offline_mode = OFFLINE_REFUSE;   // keep both on disk while the second arrives
+        body_init(&b);
+        add_item_M(&b, &g_friend, "same-ts-node-a", t0 + 60);
+        body_terminator(&b);
+        body_init(&b2);
+        add_item_M(&b2, &g_friend, "same-ts-node-b", t0 + 60);
+        body_terminator(&b2);
+        feed_init(&f, &b, 0);              // node A's pull
+        feed(&f);
+        feed_init(&f2, &b2, 0);            // node B's pull: its own watermark
+        feed(&f2);
+        settle(2, 0, 3000);
+        CHECK(msgs_count() == 2 && strcmp(g_msgs[0].text, "same-ts-node-a") == 0 &&
+              strcmp(g_msgs[1].text, "same-ts-node-b") == 0 && inbox_count(NULL) == 2 && inbox_files() == 2 &&
+              f2.task.last_timestamp == t0 + 60,
+              "6: same sender and timestamp, different content: both kept and handed out (%d)", msgs_count());
+        feed_init(&f, &b, 0);              // node A serves its message again
+        feed(&f);
+        usleep(500000);
+        CHECK(msgs_count() == 2 && inbox_files() == 2, "6: the same message again is one copy");
+        g_offline_mode = OFFLINE_TAKE;
+        backoff_passed();
+        test_express_enqueue_hold_release(conn());
+        CHECK(inbox_settle(0, 3000) == 0 && inbox_files() == 0, "6: both taken");
+        body_free(&b);
+        body_free(&b2);
+    }
+
+    /* -- a version 1 hold file (what 0096465 shipped) is still read -- */
+    {
+        Identity v1sender;
+        ExpHeldHeader hdr;
+        char dir[PATH_MAX], name[256];
+        uint8_t *payload;
+        size_t plen;
+        FILE *fp;
+        uint64_t now = (uint64_t)time(NULL);
+
+        identity_new(&v1sender);
+        plen = friend_payload(&payload, &v1sender, "written-by-0096465");
+        memset(&hdr, 0, sizeof(hdr));
+        hdr.magic = EXP_HOLD_MAGIC;
+        hdr.version = 1;
+        hdr.timestamp = t0 + 70;
+        hdr.stored_at = now;
+        hdr.size = (uint32_t)plen;
+        strncpy(hdr.from, v1sender.userid, sizeof(hdr.from) - 1);
+        snprintf(dir, sizeof(dir), "%s/%s", g_data_dir, EXP_HOLD_DIRNAME);
+        mkdir(dir, 0700);
+        snprintf(name, sizeof(name), "%s/%" PRIu64 "-%" PRIu64 "-%s.held", dir, now, t0 + 70, v1sender.userid);
+        fp = fopen(name, "wb");
+        fwrite(&hdr, sizeof(hdr), 1, fp);
+        fwrite(payload, 1, plen, fp);
+        fclose(fp);
+        free(payload);
+        test_express_enqueue_hold_release(conn());
+        usleep(300000);
+        CHECK(held_count(v1sender.userid) == 1 && access(name, F_OK) == 0 &&
+              dir_files_ending(EXP_HOLD_DIRNAME, ".bad") == 0,
+              "a version 1 hold file is indexed as it is (not set aside)");
+    }
+
+    /* -- 9. status text cut short stays inside the buffer -- */
+    {
+        char small[48];
+        int n;
+        memset(small, 'X', sizeof(small));
+        n = carrier_get_express_status(g_w, small, 40);
+        CHECK(n == 39 && small[39] == '\0' && small[40] == 'X',
+              "9: a 40-byte buffer gets 39 characters and a NUL, nothing past it (%d)", n);
+    }
+
+    stop_carrier();
+    g_use_offline_cb = 0;
+    start_carrier();
+}
+#endif
+
 int main(int argc, char *argv[])
 {
     uint8_t node_pk[PUBLIC_KEY_BYTES], node_sk[SECRET_KEY_BYTES];
@@ -1272,6 +1728,7 @@ int main(int argc, char *argv[])
         if (WANT(7)) test_hold();
         if (WANT(8)) test_until_encoding();
         if (WANT(9)) test_inbox();
+        if (WANT(10)) test_review();
 #endif
     }
 

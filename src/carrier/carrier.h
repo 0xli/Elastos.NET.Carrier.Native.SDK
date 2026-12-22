@@ -988,14 +988,23 @@ typedef struct CarrierCallbacks {
      * The core keeps every pulled offline message on disk until it is
      * taken. Return true once the message is stored (or the application
      * decided to drop it): the core then forgets it. Return false when it
-     * could not be stored: the core keeps it and calls again later (after
-     * the next pull, and after the next start). A message can therefore
-     * arrive more than once, always with the same from and timestamp;
-     * deduplicate on them. If the process ends before this returns, the
-     * message is delivered again by the next run.
+     * could not be stored: the core keeps it and calls again later, after
+     * 1, 2, 4... minutes (at most an hour) and not before newer messages;
+     * a message refused for 30 days is dropped. A message the application
+     * has never seen is never dropped. If the process ends before this
+     * returns, the message is delivered again by the next run.
+     *
+     * A message can therefore arrive more than once, always with the same
+     * from, timestamp and content. Deduplicate on all three: two different
+     * messages from one sender can carry the same timestamp (posted to two
+     * Express nodes in the same microsecond).
      *
      * When this is NULL, offline messages go to friend_message with offline
-     * set to true, and count as taken when it returns.
+     * set to true, and count as taken when it returns (re-deliveries after a
+     * crash reach friend_message too).
+     *
+     * Offline friend requests are kept on disk the same way, until
+     * friend_request has returned.
      *
      * @param
      *      carrier     [in] A handle to the Carrier node instance.
@@ -1192,15 +1201,18 @@ int carrier_express_pull_now(Carrier *carrier);
  * A few lines of text about offline messages, for diagnostics: per Express
  * node the watermark (newest timestamp acknowledged, with its UTC time) and
  * the last good pull; how many offline messages are kept on disk until the
- * application has taken them (see friend_offline_message), and how many are
- * held for senders who are not friends yet.
+ * application has taken them (see friend_offline_message), how many friend
+ * requests wait, and how many messages are held for senders who are not
+ * friends yet. A line starting "ERROR:" means a store can not be written:
+ * nothing new is acknowledged to the nodes (or delivered) until it can.
  *
  * @param
  *      carrier     [in] A handle to the Carrier node instance.
  * @param
  *      buf         [out] The buffer for the text, NUL-terminated.
  * @param
- *      len         [in] The buffer size; 1024 bytes are plenty.
+ *      len         [in] The buffer size; 2048 bytes are plenty. Longer
+ *                       text is cut at len - 1.
  *
  * @return
  *      The length of the text, or -1 (carrier_get_error(): ERROR_NOT_EXIST

@@ -21,6 +21,8 @@
 #define express_enqueue_post_message_with_receipt test_express_enqueue_post_message_with_receipt
 #define express_enqueue_pull_messages        test_express_enqueue_pull_messages
 #define express_enqueue_hold_release         test_express_enqueue_hold_release
+#define express_offline_message_done         test_express_offline_message_done
+#define express_get_status                   test_express_get_status
 #define http_read_data                       test_http_read_data
 #define http_write_data                      test_http_write_data
 
