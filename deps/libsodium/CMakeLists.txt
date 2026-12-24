@@ -17,6 +17,11 @@ if(WIN32)
 else()
     include(ExternalConfigureArgs)
 
+    # configure adds its own -O2 only when CFLAGS is not given, and we give it
+    # without CMake's per-build-type part. Without this line all crypto of
+    # Carrier is built at -O0, which costs 7 to 15 times the CPU (feedback#267).
+    list(TRANSFORM CONFIGURE_ARGS_INIT REPLACE "^CFLAGS=(.*)$" "CFLAGS=\\1 -O2")
+
     set(CONFIGURE_CMD "./configure")
     set(CONFIGURE_ARGS
         "--prefix=${CARRIER_INT_DIST_DIR}"
