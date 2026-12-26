@@ -72,6 +72,36 @@
  * which pull from a single node, still read) unless it is down. Pulling and
  * deleting visit every node each cycle.
  */
+/*
+ * What this client has handled from one node: the node's timestamp of the
+ * item and the SHA-256 of the sender's sealed payload. The payload is what
+ * the sender posted, so it is the same on every pull (the node re-encrypts
+ * only the frame around it). Kept 30 days or 5,000 entries, oldest out
+ * first, in <data_location>/express_seen_<host>_<port>.dat beside
+ * express_state.dat.
+ *
+ * Before it, the watermark was the only memory: an item at or below it was
+ * dropped without a look and, when nothing newer came, no DELETE was sent,
+ * so such an item was fetched on every pull and never delivered (one below
+ * a watermark set too far forward was lost for good). Now an item is
+ * skipped only when it is in this list, and everything handled, old or new,
+ * is counted for the DELETE.
+ */
+typedef struct ExpSeenEntry {
+    uint64_t ts;          // the node's timestamp of the item
+    uint64_t seen_at;     // seconds since the epoch, local clock
+    uint8_t hash[32];     // SHA-256 of the sealed payload
+} ExpSeenEntry;
+
+typedef struct ExpSeen {
+    ExpSeenEntry *e;      // oldest first
+    int count;
+    int cap;
+    int dirty;            // changed since the last save
+    int save_errno;       // last failed save (0: the last save worked)
+    int loaded_bad;       // damaged records skipped at load
+} ExpSeen;
+
 typedef struct ExpNode {
     char *ipv4;
     uint16_t port;
@@ -82,6 +112,7 @@ typedef struct ExpNode {
     unsigned consecutive_fails;  // GET failures in a row, for the log only
     uint64_t last_pull_at;       // seconds since the epoch of the last good GET (0: none), status only
     long latency_us;             // HEAD /version round trip at start, log only (-1: failed)
+    ExpSeen seen;                // what was handled from THIS node (laundry thread only)
 } ExpNode;
 
 typedef struct ExpStore {
@@ -236,6 +267,10 @@ typedef struct {
     uint64_t last_timestamp;
     size_t len;
     uint8_t *data;
+
+    ExpSeen *seen;               // the node's seen list (NULL: watermark only)
+    uint64_t handled_upto;       // newest timestamp handled in this GET, seen ones too (0: none)
+    unsigned old_handled;        // items at or below the watermark not in the seen list, handled now
 } ExpPullTasklet;
 
 static const int  EXP_CURLCODE_MASK    = 0x00001000;
@@ -267,6 +302,12 @@ static const char *EXP_STATE_FILENAME = "express_state.dat";
 static const char *EXP_HOLD_DIRNAME   = "express_hold";
 static const char *EXP_INBOX_DIRNAME  = "express_inbox";
 static const char *EXP_REQUESTS_DIRNAME = "express_requests";
+#define EXP_SEEN_FILEFMT           "express_seen_%s_%u.dat"
+#define EXP_SEEN_MAGIC             0x31535845u            // "EXS1"
+#define EXP_SEEN_VERSION           1u
+#define EXP_SEEN_TTL_SEC           (30 * 24 * 3600)
+#define EXP_SEEN_MAX               5000                   // per node
+#define EXP_SEEN_SLACK             256                    // grows this far past the cap before a trim
 
 /* Bounds. A hostile server or a flood of strangers must not grow memory or
  * disk without limit, and one sender must not push out the others. */
@@ -294,6 +335,7 @@ uint64_t express_test_backoff_base = 0;    // >0: replaces EXP_REFUSED_BACKOFF_B
 uint32_t express_test_release_max = 0;     // >0: replaces EXP_RELEASE_MAX_BYTES
 unsigned express_test_barriers = 0;        // device flushes done before an acknowledgement
 unsigned express_test_dir_syncs = 0;       // directory syncs after a rename
+int express_test_fail_seen_save = 0;       // >0: the next N seen list saves fail
 #endif
 #define EXP_REFUSED_BACKOFF_BASE   60                     // s, first wait after a refusal
 
@@ -549,6 +591,254 @@ static int sync_dir(const char *dir, int full)
         express_test_dir_syncs++;
 #endif
     return 0;
+}
+
+/* ---- the seen list (see ExpSeen) ---------------------------------- */
+
+typedef struct {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t count;
+    uint32_t reserved;
+} ExpSeenHeader;
+
+typedef struct {
+    uint64_t ts;
+    uint64_t seen_at;
+    uint8_t hash[32];
+    uint64_t check;       // seen_check(): a damaged record is skipped, not trusted
+} ExpSeenRecord;
+
+static uint64_t seen_check(uint64_t ts, uint64_t seen_at, const uint8_t *hash)
+{
+    uint64_t h = 0;
+    int i;
+
+    for (i = 0; i < 8; i++)
+        h = (h << 8) | hash[i];
+    return ts ^ (seen_at * 0x9E3779B97F4A7C15ull) ^ h ^ 0x5EE45EE45EE45EE4ull;
+}
+
+static void seen_path(ExpressConnector *connector, const ExpNode *node,
+                      char *buf, size_t len, const char *suffix)
+{
+    const char *base = connector && connector->carrier ? connector->carrier->pref.data_location : NULL;
+    char name[EXP_HTTP_URL_MAXSIZE];
+
+    if (!buf || len == 0)
+        return;
+    if (!base || !*base) {
+        buf[0] = '\0';
+        return;
+    }
+    snprintf(name, sizeof(name), EXP_SEEN_FILEFMT, node->ipv4, (unsigned)node->port);
+    snprintf(buf, len, "%s/%s%s", base, name, suffix ? suffix : "");
+}
+
+static int seen_find(const ExpSeen *seen, uint64_t ts, const uint8_t *hash)
+{
+    int i;
+
+    for (i = seen->count - 1; i >= 0; i--)   // newest first: a repeat is usually recent
+        if (seen->e[i].ts == ts && memcmp(seen->e[i].hash, hash, sizeof(seen->e[i].hash)) == 0)
+            return 1;
+    return 0;
+}
+
+/* Drop entries past the TTL (an entry from the future stays: the clock may
+ * have moved back), then the oldest down to `max`. */
+static void seen_trim(ExpSeen *seen, uint64_t now, int max)
+{
+    int i, n = 0;
+
+    for (i = 0; i < seen->count; i++) {
+        ExpSeenEntry *e = &seen->e[i];
+        if (e->seen_at <= now && now - e->seen_at > EXP_SEEN_TTL_SEC)
+            continue;
+        if (n != i)
+            seen->e[n] = *e;
+        n++;
+    }
+    if (n > max) {
+        memmove(seen->e, seen->e + (n - max), sizeof(*seen->e) * (size_t)max);
+        n = max;
+    }
+    if (n != seen->count)
+        seen->dirty = 1;
+    seen->count = n;
+}
+
+/* 0: recorded (or already there); < 0: out of memory, not recorded (the
+ * item may then be handed out once more later, never lost). */
+static int seen_add(ExpSeen *seen, uint64_t ts, const uint8_t *hash, uint64_t now)
+{
+    ExpSeenEntry *e;
+
+    if (seen_find(seen, ts, hash))
+        return 0;
+    if (seen->count >= EXP_SEEN_MAX + EXP_SEEN_SLACK)
+        seen_trim(seen, now, EXP_SEEN_MAX);
+    if (seen->count >= seen->cap) {
+        int cap = seen->cap ? seen->cap * 2 : 64;
+        if (cap > EXP_SEEN_MAX + EXP_SEEN_SLACK)
+            cap = EXP_SEEN_MAX + EXP_SEEN_SLACK;
+        e = realloc(seen->e, sizeof(*e) * (size_t)cap);
+        if (!e) {
+            vlogE("Express: out of memory growing the seen list to %d entries", cap);
+            return -1;
+        }
+        seen->e = e;
+        seen->cap = cap;
+    }
+    e = &seen->e[seen->count++];
+    e->ts = ts;
+    e->seen_at = now;
+    memcpy(e->hash, hash, sizeof(e->hash));
+    seen->dirty = 1;
+    return 0;
+}
+
+static void seen_free(ExpSeen *seen)
+{
+    free(seen->e);
+    memset(seen, 0, sizeof(*seen));
+}
+
+/*
+ * Load a node's seen list. Never fails the start: a missing, unreadable or
+ * damaged file gives an empty (or shorter) list, which can only mean an old
+ * item is handed out once more, never that one is lost.
+ */
+static void seen_load(ExpressConnector *connector, ExpNode *node)
+{
+    char path[PATH_MAX], tmp[PATH_MAX];
+    ExpSeenHeader hdr;
+    ExpSeenRecord rec;
+    FILE *fp;
+    uint32_t i;
+    uint64_t now = now_seconds();
+    int bad = 0;
+
+    seen_path(connector, node, path, sizeof(path), NULL);
+    seen_path(connector, node, tmp, sizeof(tmp), ".tmp");
+    if (!path[0])
+        return;
+    if (tmp[0])
+        unlink(tmp);   // a save cut off by a kill; the old file is intact
+
+    fp = fopen(path, "rb");
+    if (!fp) {
+        if (errno != ENOENT)
+            vlogW("Express: seen list %s can not be read (%s); starting with an empty one", path, strerror(errno));
+        return;
+    }
+    if (fread(&hdr, 1, sizeof(hdr), fp) != sizeof(hdr) ||
+        hdr.magic != EXP_SEEN_MAGIC || hdr.version != EXP_SEEN_VERSION ||
+        hdr.count > EXP_SEEN_MAX + EXP_SEEN_SLACK) {
+        vlogW("Express: seen list %s is damaged (header); starting with an empty one", path);
+        fclose(fp);
+        return;
+    }
+    for (i = 0; i < hdr.count; i++) {
+        if (fread(&rec, 1, sizeof(rec), fp) != sizeof(rec)) {
+            bad += (int)(hdr.count - i);   // cut short
+            break;
+        }
+        if (rec.check != seen_check(rec.ts, rec.seen_at, rec.hash) || rec.ts == 0) {
+            bad++;
+            continue;
+        }
+        if (seen_add(&node->seen, rec.ts, rec.hash, rec.seen_at) < 0)
+            break;
+    }
+    fclose(fp);
+    node->seen.loaded_bad = bad;
+    seen_trim(&node->seen, now, EXP_SEEN_MAX);
+    node->seen.dirty = bad > 0;   // rewrite a damaged file clean
+    if (bad)
+        vlogW("Express: seen list %s: %d damaged record(s) skipped, %d kept", path, bad, node->seen.count);
+    else
+        vlogD("Express: seen list %s: %d entries", path, node->seen.count);
+}
+
+/*
+ * Write a node's seen list if it changed: a temporary file, fsync, rename,
+ * so a kill or a full disk leaves the previous file whole. < 0: not saved
+ * (the list stays in memory, marked changed, and the next save tries
+ * again). Laundry thread.
+ */
+static int seen_save(ExpressConnector *connector, ExpNode *node)
+{
+    ExpSeen *seen = &node->seen;
+    char path[PATH_MAX], tmp[PATH_MAX];
+    const char *base;
+    ExpSeenHeader hdr;
+    FILE *fp;
+    int i, err = 0;
+
+    if (!seen->dirty)
+        return 0;
+    seen_path(connector, node, path, sizeof(path), NULL);
+    seen_path(connector, node, tmp, sizeof(tmp), ".tmp");
+    if (!path[0])
+        return 0;
+
+    seen_trim(seen, now_seconds(), EXP_SEEN_MAX);
+
+#ifdef EXPRESS_TEST_HOOKS
+    if (express_test_fail_seen_save > 0) {
+        express_test_fail_seen_save--;
+        vlogW("Express: TEST hook: seen list save failure injected");
+        seen->save_errno = ENOSPC;
+        return -1;
+    }
+#endif
+    fp = fopen(tmp, "wb");
+    if (!fp) {
+        err = errno;
+        goto fail;
+    }
+    memset(&hdr, 0, sizeof(hdr));
+    hdr.magic = EXP_SEEN_MAGIC;
+    hdr.version = EXP_SEEN_VERSION;
+    hdr.count = (uint32_t)seen->count;
+    if (fwrite(&hdr, 1, sizeof(hdr), fp) != sizeof(hdr))
+        err = errno ? errno : EIO;
+    for (i = 0; !err && i < seen->count; i++) {
+        ExpSeenRecord rec;
+        memset(&rec, 0, sizeof(rec));
+        rec.ts = seen->e[i].ts;
+        rec.seen_at = seen->e[i].seen_at;
+        memcpy(rec.hash, seen->e[i].hash, sizeof(rec.hash));
+        rec.check = seen_check(rec.ts, rec.seen_at, rec.hash);
+        if (fwrite(&rec, 1, sizeof(rec), fp) != sizeof(rec))
+            err = errno ? errno : EIO;
+    }
+    if (!err && (fflush(fp) != 0 || sync_fd(fileno(fp), 0) != 0))
+        err = errno ? errno : EIO;
+    if (fclose(fp) != 0 && !err)
+        err = errno ? errno : EIO;
+    if (err)
+        goto fail;
+    if (rename(tmp, path) != 0) {
+        err = errno;
+        goto fail;
+    }
+    base = connector->carrier->pref.data_location;
+    sync_dir(base, 0);
+    seen->dirty = 0;
+    if (seen->save_errno)
+        vlogI("Express: seen list %s written again (%d entries)", path, seen->count);
+    seen->save_errno = 0;
+    return 0;
+
+fail:
+    unlink(tmp);
+    if (!seen->save_errno)
+        vlogW("Express: seen list %s can not be written (%s); kept in memory, tried again after the next pull",
+              path, strerror(err));
+    seen->save_errno = err ? err : EIO;
+    return -1;
 }
 
 static void store_item_path(ExpressConnector *connector, const ExpStore *st,
@@ -1282,12 +1572,18 @@ static void store_hand_out(ExpressConnector *connector, ExpStore *st, ExpHeldIte
  * failure. In the first two cases *timestamp advances past the item; one
  * unacceptable item must never leave everything behind it waiting.
  */
-static int process_message(ExpressConnector *connector,
+static int deliver_item(ExpressConnector *connector, PacketPullMsg *pmsgp,
+                        uint64_t last_ts, uint64_t *timestamp);
+
+static int process_message(ExpressConnector *connector, ExpPullTasklet *task,
                            uint8_t *data, size_t size,
                            uint64_t last_ts, uint64_t *timestamp)
 {
     int rc;
     PacketPullMsg pmsg;
+    uint8_t key[crypto_hash_sha256_BYTES];
+    ExpSeen *seen = task ? task->seen : NULL;
+    int old;
 
     *timestamp = last_ts;
 
@@ -1302,11 +1598,60 @@ static int process_message(ExpressConnector *connector,
         return EXP_ITEM_SKIP;
     }
 
-    if (last_ts >= pmsg.timestamp) {
-        vlogW("Express: duplicate/old offline message dropped. ts=%" PRIu64 ", last=%" PRIu64,
-              pmsg.timestamp, last_ts);
+    old = last_ts >= pmsg.timestamp;
+    if (!seen) {
+        // No seen list (a caller without a node): the watermark decides alone.
+        if (old) {
+            vlogW("Express: duplicate/old offline message dropped. ts=%" PRIu64 ", last=%" PRIu64,
+                  pmsg.timestamp, last_ts);
+            return EXP_ITEM_OK;
+        }
+        return deliver_item(connector, &pmsg, last_ts, timestamp);
+    }
+
+    /*
+     * The seen list decides (see ExpSeen). Handled before: count it for the
+     * DELETE and move on. Not handled, even at or below the watermark: hand
+     * it over like a new item, remember it, and count it for the DELETE.
+     */
+    crypto_hash_sha256(key, pmsg.payload ? pmsg.payload : (const uint8_t *)"",
+                       pmsg.payload ? (unsigned long long)pmsg.payload_sz : 0);
+    if (seen_find(seen, pmsg.timestamp, key)) {
+        vlogD("Express: offline item ts=%" PRIu64 " handled before, counted for the delete", pmsg.timestamp);
+        if (pmsg.timestamp > task->handled_upto)
+            task->handled_upto = pmsg.timestamp;
+        if (!old)
+            *timestamp = pmsg.timestamp;
         return EXP_ITEM_OK;
     }
+    if (old)
+        vlogI("Express: offline item ts=%" PRIu64 " at or below the watermark %" PRIu64
+              " was never handled here: handling it now", pmsg.timestamp, last_ts);
+
+    rc = deliver_item(connector, &pmsg, last_ts, timestamp);
+    if (rc < 0)
+        return rc;   // a local failure: not handled, not remembered, not acknowledged
+
+    seen_add(seen, pmsg.timestamp, key, now_seconds());
+    if (pmsg.timestamp > task->handled_upto)
+        task->handled_upto = pmsg.timestamp;
+    if (old) {
+        task->old_handled++;
+        *timestamp = last_ts;   // an old item never moves the watermark back
+    }
+    return rc;
+}
+
+/*
+ * Hand one offline item over (or hold it, or skip it): the part of
+ * process_message after the dedup decision. Same return contract;
+ * *timestamp is the item's timestamp unless a local failure says stop.
+ */
+static int deliver_item(ExpressConnector *connector, PacketPullMsg *pmsgp,
+                        uint64_t last_ts, uint64_t *timestamp)
+{
+    int rc;
+    PacketPullMsg pmsg = *pmsgp;
 
     // From here on the item is "ours": whatever happens to it, the watermark
     // moves past it unless a local failure says stop.
@@ -1444,7 +1789,7 @@ static int process_message(ExpressConnector *connector,
 
 /* Decrypt one frame with the node key and process it. Same return contract
  * as process_message; a frame that does not decrypt is skipped. */
-static int parse_msg(ExpressConnector *connector, uint8_t *shared_key,
+static int parse_msg(ExpressConnector *connector, ExpPullTasklet *task, uint8_t *shared_key,
                      uint8_t *crypted_data, size_t crypted_size,
                      uint64_t last_ts, uint64_t *timestamp)
 {
@@ -1470,7 +1815,7 @@ static int parse_msg(ExpressConnector *connector, uint8_t *shared_key,
         return EXP_ITEM_SKIP;
     }
 
-    rc = process_message(connector, plain_data, (size_t)plain_size, last_ts, timestamp);
+    rc = process_message(connector, task, plain_data, (size_t)plain_size, last_ts, timestamp);
     free(plain_data);
     return rc;
 }
@@ -1491,7 +1836,7 @@ typedef struct {
  * handled or skipped, otherwise to last_ts (the terminator too; the old code
  * left it untouched there and the caller then read an uninitialised value).
  */
-static ssize_t parse_exp_resp(ExpressConnector *connector, uint8_t *shared_key,
+static ssize_t parse_exp_resp(ExpressConnector *connector, ExpPullTasklet *task, uint8_t *shared_key,
                               const uint8_t *data, size_t size,
                               uint64_t last_ts, uint64_t *timestamp)
 {
@@ -1524,7 +1869,7 @@ static ssize_t parse_exp_resp(ExpressConnector *connector, uint8_t *shared_key,
     if (len > size - sizeof(exp_resp_t))
         return 0;
 
-    rc = parse_msg(connector, shared_key, (uint8_t *)data + sizeof(exp_resp_t), len,
+    rc = parse_msg(connector, task, shared_key, (uint8_t *)data + sizeof(exp_resp_t), len,
                    last_ts, timestamp);
     if (rc < 0) {
         vlogW("Express: stopping at frame ts>%" PRIu64 " after a local failure (%x); nothing past it is acknowledged",
@@ -1585,7 +1930,7 @@ size_t http_read_data(char *buffer, size_t size, size_t nitems, void *userdata)
     task->len += buf_sz;
 
     for (parsed = 0;
-         (rc = parse_exp_resp(connector, task->shared_key_cache,
+         (rc = parse_exp_resp(connector, task, task->shared_key_cache,
                               task->data + parsed, task->len - parsed,
                               task->last_timestamp, &ts)) > 0;
          parsed += (size_t)rc, task->last_timestamp = ts) ;
@@ -2202,6 +2547,9 @@ static int pullmsgs_runner(ExpTasklet *base)
 
         task->shared_key_cache = node->shared_key;
         task->last_timestamp = node->last_timestamp;
+        task->seen = &node->seen;
+        task->handled_upto = 0;
+        task->old_handled = 0;
         if (task->data) {               // leftover bytes from the previous node
             deref(task->data);
             task->data = NULL;
@@ -2230,7 +2578,7 @@ static int pullmsgs_runner(ExpTasklet *base)
          * every file written. If that fails, acknowledge nothing; the items
          * are pulled again (and found already stored) next time.
          */
-        if (task->last_timestamp > node->last_timestamp) {
+        if (task->last_timestamp > node->last_timestamp || task->handled_upto) {
             int brc;
             pthread_mutex_lock(&connector->store_lock);
             brc = store_barrier(connector);
@@ -2239,10 +2587,23 @@ static int pullmsgs_runner(ExpTasklet *base)
                 vlogE("Express: pull from node #%d %s:%u not acknowledged: the stored items could not be flushed",
                       idx, node->ipv4, (unsigned)node->port);
                 task->last_timestamp = node->last_timestamp;
+                task->handled_upto = 0;
                 if (rc >= 0)
                     rc = CARRIER_EXPRESS_ERROR(ERROR_WRONG_STATE);
             }
         }
+        /*
+         * Remember what was handled before the node is told anything
+         * (watermark, DELETE): a kill after this finds it handled; a kill
+         * before it finds it in the inbox, or hands it over once more. A
+         * list that can not be written is kept in memory and tried again;
+         * it never holds back the DELETE, which only removes what was handled.
+         */
+        if (task->handled_upto && node->seen.dirty)
+            seen_save(connector, node);
+        if (task->old_handled)
+            vlogI("Express: node #%d %s:%u: %u item(s) at or below the watermark handled now",
+                  idx, node->ipv4, (unsigned)node->port, task->old_handled);
         if (rc < 0) {
             pthread_mutex_lock(&connector->lock);
             node->consecutive_fails++;
@@ -2257,10 +2618,15 @@ static int pullmsgs_runner(ExpTasklet *base)
             // A cut-off or aborted transfer: whatever was fully handled before
             // the cut is acknowledged (and deleted on the next good cycle), so
             // a retry does not deliver it twice. Nothing past it is.
-            if (task->last_timestamp > node->last_timestamp) {
+            if (task->last_timestamp > node->last_timestamp ||
+                task->handled_upto > node->pending_del) {
                 pthread_mutex_lock(&connector->lock);
-                node->last_timestamp = task->last_timestamp;
-                node->pending_del = task->last_timestamp;
+                if (task->last_timestamp > node->last_timestamp) {
+                    node->last_timestamp = task->last_timestamp;
+                    node->pending_del = task->last_timestamp;
+                }
+                if (task->handled_upto > node->pending_del)
+                    node->pending_del = task->handled_upto;
                 pthread_mutex_unlock(&connector->lock);
                 save_express_state(connector);
                 vlogI("Express: node #%d %s:%u partial pull, watermark=%" PRIu64 " (prefix handled)",
@@ -2280,10 +2646,26 @@ static int pullmsgs_runner(ExpTasklet *base)
         node->last_pull_at = now_seconds();
         pthread_mutex_unlock(&connector->lock);
 
-        if (task->last_timestamp > node->last_timestamp) {
+        /*
+         * The whole body was read and every item in it handled (a local
+         * failure aborts the transfer), so a DELETE up to the newest item
+         * handled removes nothing unhandled, in whatever order the node
+         * sent them. That covers items at or below the watermark too, which
+         * otherwise stayed on the node and were fetched on every pull.
+         */
+        if (task->handled_upto > node->pending_del && task->last_timestamp <= node->last_timestamp) {
+            pthread_mutex_lock(&connector->lock);
+            node->pending_del = task->handled_upto;
+            pthread_mutex_unlock(&connector->lock);
+            save_express_state(connector);
+            vlogD("Express: pulled from node #%d %s:%u, nothing new; delete owed up to %" PRIu64,
+                  idx, node->ipv4, (unsigned)node->port, node->pending_del);
+        } else if (task->last_timestamp > node->last_timestamp) {
             pthread_mutex_lock(&connector->lock);
             node->last_timestamp = task->last_timestamp;
             node->pending_del = task->last_timestamp;
+            if (task->handled_upto > node->pending_del)
+                node->pending_del = task->handled_upto;
             pthread_mutex_unlock(&connector->lock);
             save_express_state(connector);
             vlogI("Express: pulled from node #%d %s:%u, watermark=%" PRIu64,
@@ -2431,6 +2813,7 @@ static int enqueue_post_tasklet(ExpressConnector *connector, const char *to,
 static void connector_releaser(void *arg)
 {
     ExpressConnector *connector = (ExpressConnector *)arg;
+    int idx;
     assert(connector);
 
     if (connector->task_list) {
@@ -2450,6 +2833,9 @@ static void connector_releaser(void *arg)
         deref(connector->requests.items);
         connector->requests.items = NULL;
     }
+
+    for (idx = 0; idx < connector->express_nodes_size; idx++)
+        seen_free(&connector->express_nodes[idx].seen);
 
     connector->carrier = NULL;
 
@@ -2565,6 +2951,8 @@ ExpressConnector *express_connector_create(Carrier *carrier,
     }
     // after the node table: the state file is keyed by node.
     load_express_state(connector);
+    for (idx = 0; idx < connector->express_nodes_size; idx++)
+        seen_load(connector, &connector->express_nodes[idx]);
 
     connector->hold.dirname = EXP_HOLD_DIRNAME;
     connector->hold.label = "held";

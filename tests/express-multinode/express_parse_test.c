@@ -1872,6 +1872,327 @@ static void test_review(void)
 }
 #endif
 
+#ifndef OLD_EXPRESS
+/* ---- 11. the seen list (items at or below the watermark) ---------- */
+
+static ExpNode *node0(void) { return &conn()->express_nodes[0]; }
+
+static void seen_save_fn(void *arg) { *(int *)arg = seen_save(conn(), node0()); }
+static int seen_save_now(void) { int rc = 0; on_laundry(seen_save_fn, &rc); return rc; }
+
+static void seen_reload_fn(void *arg)
+{
+    (void)arg;
+    seen_free(&node0()->seen);
+    seen_load(conn(), node0());
+}
+/* What a restart does to the list: drop the memory, read the file. */
+static void seen_reload(void) { on_laundry(seen_reload_fn, NULL); }
+
+static int seen_count(void) { return node0()->seen.count; }
+
+static void seen_file(char *path, size_t len) { seen_path(conn(), node0(), path, len, NULL); }
+
+static long file_size(const char *path)
+{
+    struct stat st;
+    return stat(path, &st) == 0 ? (long)st.st_size : -1;
+}
+
+static int msgs_with_text(const char *text)
+{
+    int i, n = 0;
+    pthread_mutex_lock(&g_lock);
+    for (i = 0; i < g_nmsgs; i++)
+        if (strcmp(g_msgs[i].text, text) == 0)
+            n++;
+    pthread_mutex_unlock(&g_lock);
+    return n;
+}
+
+typedef struct { int n; uint64_t ts0; uint64_t now; } SeenFill;
+static void seen_fill_fn(void *arg)
+{
+    SeenFill *sf = (SeenFill *)arg;
+    int i;
+    for (i = 0; i < sf->n; i++) {
+        uint8_t h[32];
+        uint64_t ts = sf->ts0 + (uint64_t)i;
+        crypto_hash_sha256(h, (const uint8_t *)&ts, sizeof(ts));
+        seen_add(&node0()->seen, ts, h, sf->now + (uint64_t)i);
+    }
+}
+typedef struct { uint64_t ts; int found; } SeenProbe;
+static void seen_probe_fn(void *arg)
+{
+    SeenProbe *sp = (SeenProbe *)arg;
+    uint8_t h[32];
+    crypto_hash_sha256(h, (const uint8_t *)&sp->ts, sizeof(sp->ts));
+    sp->found = seen_find(&node0()->seen, sp->ts, h);
+}
+static int seen_has_fill(uint64_t ts) { SeenProbe sp = { ts, 0 }; on_laundry(seen_probe_fn, &sp); return sp.found; }
+
+static void test_seen(void)
+{
+    Body b, b2, first, b3;
+    Feed f;
+    uint64_t t0 = next_ts_round();
+    uint64_t wm;
+    char path[PATH_MAX];
+    int rc, m0;
+    pid_t pid;
+    int wstatus = 0;
+
+    printf("\n== 11. seen list: what is at or below the watermark\n");
+    g_offline_mode = OFFLINE_TAKE;
+    reset_counts();
+    seen_file(path, sizeof(path));
+
+    // An item below the watermark that was never handled: delivered now
+    // (the old code dropped it and never deleted it: fetched forever).
+    body_init(&b);
+    add_item_M(&b, &g_friend, "below-never-seen", t0 + 1);
+    add_item_M(&b, &g_friend, "above", t0 + 20);
+    body_terminator(&b);
+    wm = t0 + 10;
+    feed_init(&f, &b, wm); f.task.seen = &node0()->seen;
+    feed(&f);
+    settle(2, 0, 3000);
+    CHECK(msgs_with_text("below-never-seen") == 1 && msgs_with_text("above") == 1,
+          "below the watermark and never handled: delivered (%d), the newer one too (%d)",
+          msgs_with_text("below-never-seen"), msgs_with_text("above"));
+    CHECK(f.task.last_timestamp == t0 + 20 && f.task.handled_upto == t0 + 20 && f.task.old_handled == 1,
+          "watermark moves to the newest only (%s), the delete covers both (%s), 1 old item handled (%u)",
+          f.task.last_timestamp == t0 + 20 ? "yes" : "NO", f.task.handled_upto == t0 + 20 ? "yes" : "NO",
+          f.task.old_handled);
+
+    // The same body again: nothing delivered, everything counted for the delete.
+    feed_init(&f, &b, t0 + 20); f.task.seen = &node0()->seen;
+    feed(&f);
+    settle(3, 0, 800);
+    CHECK(msgs_count() == 2 && f.task.handled_upto == t0 + 20 && f.task.last_timestamp == t0 + 20,
+          "served again: nothing delivered twice (%d), counted for the delete up to the newest", msgs_count());
+
+    // A watermark at 0 (a repaired cursor): what was handled stays handled.
+    feed_init(&f, &b, 0); f.task.seen = &node0()->seen;
+    feed(&f);
+    settle(3, 0, 800);
+    CHECK(msgs_count() == 2 && f.task.last_timestamp == t0 + 20,
+          "watermark 0: nothing delivered twice (%d), watermark back to the newest", msgs_count());
+    first = b;   // the node serves these same bytes again below
+
+    // Out of order, and two items with one timestamp: all delivered.
+    reset_counts();
+    body_init(&b);
+    add_item_M(&b, &g_friend, "order-31", t0 + 31);
+    add_item_M(&b, &g_friend, "order-30", t0 + 30);
+    add_item_M(&b, &g_friend, "same-ts-a", t0 + 40);
+    add_item_M(&b, &g_friend, "same-ts-b", t0 + 40);
+    body_terminator(&b);
+    feed_init(&f, &b, t0 + 20); f.task.seen = &node0()->seen;
+    feed(&f);
+    settle(4, 0, 3000);
+    CHECK(msgs_with_text("order-30") == 1 && msgs_with_text("order-31") == 1,
+          "an older item after a newer one in the same body: both delivered");
+    CHECK(msgs_with_text("same-ts-a") == 1 && msgs_with_text("same-ts-b") == 1,
+          "two items with the same timestamp: both delivered (the watermark alone dropped the second)");
+    body_free(&b);
+
+    // Saved beside the state file, and read back after a restart.
+    rc = seen_save_now();
+    CHECK(rc == 0 && file_size(path) == (long)(sizeof(ExpSeenHeader) + sizeof(ExpSeenRecord) * (size_t)seen_count()),
+          "saved: %s, %d entries, %ld bytes", rc == 0 ? "ok" : "FAILED", seen_count(), file_size(path));
+    {
+        int before = seen_count();
+        stop_carrier();
+        start_carrier();
+        CHECK(seen_count() == before, "restart: the list is read back (%d of %d)", seen_count(), before);
+    }
+    reset_counts();
+    feed_init(&f, &first, 0); f.task.seen = &node0()->seen;
+    feed(&f);
+    settle(1, 0, 800);
+    CHECK(msgs_count() == 0 && f.task.handled_upto == t0 + 20,
+          "after the restart, a handled item served again is not delivered (%d), only counted for the delete",
+          msgs_count());
+
+    // Damaged: one record changed on disk. That one item comes again once;
+    // nothing is lost, the rest is kept, and the file is written clean.
+    {
+        FILE *fp;
+        int before = seen_count();
+        long off = (long)sizeof(ExpSeenHeader);   // the first record: "below-never-seen"
+        fp = fopen(path, "r+b");
+        if (fp) {
+            fseek(fp, off + 3, SEEK_SET);
+            fputc(0x5a, fp);
+            fclose(fp);
+        }
+        seen_reload();
+        CHECK(node0()->seen.loaded_bad == 1 && seen_count() == before - 1 && node0()->seen.dirty,
+              "one damaged record: skipped (%d), %d of %d kept, marked for a clean rewrite",
+              node0()->seen.loaded_bad, seen_count(), before);
+        feed_init(&f, &first, t0 + 40); f.task.seen = &node0()->seen;
+        feed(&f);
+        settle(1, 0, 3000);
+        CHECK(msgs_with_text("below-never-seen") == 1 && msgs_with_text("above") == 0,
+              "the damaged one's item is handed over once more (%d), not lost", msgs_with_text("below-never-seen"));
+        CHECK(seen_save_now() == 0, "and the list is written clean");
+        seen_reload();
+        CHECK(node0()->seen.loaded_bad == 0 && seen_count() == before,
+              "read back clean: %d entries, %d damaged", seen_count(), node0()->seen.loaded_bad);
+    }
+    body_free(&first);
+
+    // Garbage, a cut-off file and a stale temp file: the core still starts.
+    {
+        FILE *fp;
+        char tmp[PATH_MAX + 8];
+        long full = file_size(path);
+        int before = seen_count();
+
+        if (truncate(path, full - (long)sizeof(ExpSeenRecord) / 2) == 0)
+            seen_reload();
+        CHECK(seen_count() == before - 1, "file cut in its last record: the complete ones are kept (%d of %d)",
+              seen_count(), before);
+
+        snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+        fp = fopen(tmp, "wb");
+        if (fp) { fputs("half a save", fp); fclose(fp); }
+        fp = fopen(path, "wb");
+        if (fp) { fputs("not a seen list at all", fp); fclose(fp); }
+        stop_carrier();
+        start_carrier();
+        CHECK(g_w && conn() && seen_count() == 0 && access(tmp, F_OK) != 0,
+              "garbage file: the core starts, with an empty list (%d); the stale temp file is gone", seen_count());
+    }
+
+    // An empty list after damage: an old item still on the node comes once
+    // more, then is remembered. Never lost.
+    reset_counts();
+    body_init(&b);
+    add_item_M(&b, &g_friend, "after-garbage", t0 + 50);
+    body_terminator(&b);
+    feed_init(&f, &b, t0 + 60); f.task.seen = &node0()->seen;
+    feed(&f);
+    settle(1, 0, 3000);
+    feed_init(&f, &b, t0 + 60); f.task.seen = &node0()->seen;
+    feed(&f);
+    settle(2, 0, 800);
+    CHECK(msgs_with_text("after-garbage") == 1, "below the watermark with an empty list: delivered once, not twice (%d)",
+          msgs_with_text("after-garbage"));
+    body_free(&b);
+
+    // Full: 5,000 entries per node; the oldest go first; a save writes 5,000.
+    {
+        SeenFill sf = { EXP_SEEN_MAX + 300, t0 + 100000, now_seconds() - 1000 };
+        on_laundry(seen_fill_fn, &sf);
+        CHECK(seen_count() <= EXP_SEEN_MAX + EXP_SEEN_SLACK, "growing past the cap trims in memory (%d entries)", seen_count());
+        CHECK(seen_save_now() == 0 && seen_count() == EXP_SEEN_MAX &&
+              file_size(path) == (long)(sizeof(ExpSeenHeader) + sizeof(ExpSeenRecord) * EXP_SEEN_MAX),
+              "full: saved with exactly %d entries (%d, %ld bytes)", EXP_SEEN_MAX, seen_count(), file_size(path));
+        CHECK(seen_has_fill(t0 + 100000 + EXP_SEEN_MAX + 299) && !seen_has_fill(t0 + 100000),
+              "the newest is kept, the oldest went first");
+        seen_reload();
+        CHECK(seen_count() == EXP_SEEN_MAX, "read back: %d entries", seen_count());
+    }
+    // 30 days: older entries go at the next save.
+    {
+        int before = seen_count();
+        SeenFill sf = { 3, t0 + 900000, now_seconds() - (uint64_t)EXP_SEEN_TTL_SEC - 3600 };
+        on_laundry(seen_fill_fn, &sf);
+        CHECK(seen_has_fill(t0 + 900000) && seen_count() == before + 3, "entries 31 days old are there until the next save");
+        seen_save_now();
+        CHECK(!seen_has_fill(t0 + 900000) && seen_count() == before,
+              "after the save they are gone (%d entries)", seen_count());
+    }
+
+    // Disk full: the save fails, the old file stays whole, the list stays
+    // in memory and the next save writes it.
+    {
+        long before_size = file_size(path);
+        int before = seen_count();
+        reset_counts();
+        body_init(&b);
+        add_item_M(&b, &g_friend, "disk-full", t0 + 70);
+        body_terminator(&b);
+        feed_init(&f, &b, t0 + 60); f.task.seen = &node0()->seen;
+        feed(&f);
+        settle(1, 0, 3000);
+        express_test_fail_seen_save = 1;
+        rc = seen_save_now();
+        CHECK(rc < 0 && file_size(path) == before_size && node0()->seen.dirty && node0()->seen.save_errno == ENOSPC,
+              "save fails: reported (%d), the old file is untouched, the list is still marked to save", rc);
+        feed_init(&f, &b, t0 + 70); f.task.seen = &node0()->seen;
+        feed(&f);
+        settle(2, 0, 800);
+        CHECK(msgs_with_text("disk-full") == 1, "meanwhile the item is still known in memory: not delivered twice");
+        CHECK(seen_save_now() == 0 && seen_count() >= before && node0()->seen.save_errno == 0,
+              "the next save works (%d entries)", seen_count());
+        body_free(&b);
+    }
+
+    // Killed between handing the message over and saving the list: after
+    // the restart it is handed over once more (the apps drop that repeat),
+    // never lost.
+    reset_counts();
+    body_init(&b2);
+    add_item_M(&b2, &g_friend, "killed-before-save", t0 + 80);
+    body_terminator(&b2);
+    m0 = seen_count();
+    stop_carrier();
+    fflush(stdout);
+    pid = fork();
+    if (pid == 0) {
+        start_carrier();
+        usleep(200000);
+        feed_init(&f, &b2, t0 + 70); f.task.seen = &node0()->seen;
+        feed(&f);
+        settle(1, 0, 3000);
+        _exit(msgs_with_text("killed-before-save") == 1 ? 0 : 5);   // no save: killed here
+    }
+    waitpid(pid, &wstatus, 0);
+    CHECK(WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0,
+          "child: handed the message over, then died before saving the list (exit %d)", WEXITSTATUS(wstatus));
+    start_carrier();
+    CHECK(seen_count() == m0, "after the restart the list does not have it (%d entries)", seen_count());
+    feed_init(&f, &b2, t0 + 80); f.task.seen = &node0()->seen;   // the watermark was not saved either; worst case it was
+    feed(&f);
+    settle(1, 0, 3000);
+    CHECK(msgs_with_text("killed-before-save") == 1 && f.task.handled_upto == t0 + 80,
+          "the node serves it again: handed over once more (%d), counted for the delete", msgs_with_text("killed-before-save"));
+
+    // Killed after saving the list, before the watermark and the DELETE:
+    // after the restart it is not handed over again, only deleted.
+    reset_counts();
+    body_init(&b3);
+    add_item_M(&b3, &g_friend, "killed-after-save", t0 + 90);
+    body_terminator(&b3);
+    stop_carrier();
+    fflush(stdout);
+    pid = fork();
+    if (pid == 0) {
+        start_carrier();
+        usleep(200000);
+        feed_init(&f, &b3, t0 + 80); f.task.seen = &node0()->seen;
+        feed(&f);
+        settle(1, 0, 3000);
+        _exit(msgs_with_text("killed-after-save") == 1 && seen_save_now() == 0 ? 0 : 5);
+    }
+    waitpid(pid, &wstatus, 0);
+    CHECK(WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0,
+          "child: handed the message over, saved the list, died before the watermark (exit %d)", WEXITSTATUS(wstatus));
+    start_carrier();
+    feed_init(&f, &b3, t0 + 80); f.task.seen = &node0()->seen;    // the old watermark
+    feed(&f);
+    settle(1, 0, 800);
+    CHECK(msgs_count() == 0 && f.task.handled_upto == t0 + 90 && f.task.last_timestamp == t0 + 90,
+          "after the restart: not handed over again (%d), watermark and delete move past it", msgs_count());
+    body_free(&b3);
+    body_free(&b2);
+}
+#endif
+
 int main(int argc, char *argv[])
 {
     uint8_t node_pk[PUBLIC_KEY_BYTES], node_sk[SECRET_KEY_BYTES];
@@ -1919,6 +2240,7 @@ int main(int argc, char *argv[])
         if (WANT(8)) test_until_encoding();
         if (WANT(9)) test_inbox();
         if (WANT(10)) test_review();
+        if (WANT(11)) test_seen();
 #endif
     }
 
