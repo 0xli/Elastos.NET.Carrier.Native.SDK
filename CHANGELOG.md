@@ -1,3 +1,25 @@
+## Express seen list (2026-12-25)
+
+> **WARNING — group service: do not take this core as it is.** The group service's start-up repair
+> (`repairExpressState` in the group repo, `Tools/ExpressCursor.h`) sets a bad Express cursor to "now". With the
+> older core that hid the old mail left on the node. With this core every item still on the node at or below that
+> cursor that is not in the seen list is handed over, so a group service would send those old messages out to all
+> members again. The group service needs its own change and test before it uses this core.
+
+- Per Express node, a list of the items already handled: (node timestamp, SHA-256 of the sender's sealed payload),
+  30 days or 5,000 entries, in `<data dir>/express_seen_<host>_<port>.dat` (16-byte header, 56-byte records with a
+  check value; written to `.tmp`, fsync, rename, directory sync)
+- An item at or below the watermark that is not in the list is now handed over (it used to be dropped as "old"); an
+  item in the list is not handed over again and only counts for the DELETE. The watermark never moves back
+- Fixed on the way: an older item after a newer one in the same body, and two items with the same timestamp, were dropped
+- Order in a pull: store barrier, seen file, `express_state.dat`, then `DELETE ?until=` (newest item handled), only after
+  a GET that was read whole
+- A missing, damaged, cut-off or unwritable seen file never loses mail and never stops the start; the worst case is one
+  repeat per old item
+- On a device's first start with this core: every item still on a node at or below its watermark comes once more, then is
+  deleted (normally none; at most what the node keeps per receiver, 1,000 messages + 100 requests)
+- No wire change, no API change. Tests: `express_parse_test` section 11 (30 checks), `run_seen_test.py`
+
 ## Mailbox permits + registry v1.1 (2026-11-30, piece E)
 
 - Packet 37 `MAILBOX_PERMIT`; permits issued on accept / add-and-connect / first run, held per owner, sent as `X-Mailbox-Permit` on offline messages; sent over the session only after this session's userinfo says proto ≥ 3 (never the saved proto)

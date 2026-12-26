@@ -108,6 +108,45 @@ are in that repo's `docs/RELEASE-AND-CI.md` §6.9 and §6.11.
 If `xcode-select -p` points at CommandLineTools, prefix the xcodebuild calls
 with `DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer`.
 
+### 2.5 The seen-list core for the iOS 1.8.65 line (2026-12-25)
+
+What 1.8.65 ships was built from native **c98f8b5** + Swift **3cc7d14** (see
+`~/devs/agentnet-v2/xcf-inbox/PROVENANCE.md`). The seen list changes only
+`src/carrier/express.c`, so the Swift binding stays **3cc7d14** (branch
+`feat/offline-inbox`, worktree `~/devs/agentnet-v2/swift-inbox`) and `carrier.h`
+is unchanged. Native: branch `fix/express-seen-list`, commit **380c9ce**,
+worktree `~/devs/agentnet-v2/native-seen` (`build/.tarballs` already filled).
+Deployment target 15.0, as in the shipped builds (not 13.0 as in 2.3).
+
+```bash
+cd ~/devs/agentnet-v2/native-seen && git status --porcelain && git log --oneline -1 && for cfg in "iphoneos arm64" "iphonesimulator arm64" "iphonesimulator x86_64"; do plat=${cfg%% *}; arch=${cfg##* }; d=build/ios-$plat-$arch; mkdir -p $d; (cd $d && cmake -DCMAKE_TOOLCHAIN_FILE=../../cmake/iOSToolchain2.cmake -DIOS_PLATFORM=$plat -DIOS_ARCH=$arch -DENABLE_SHARED=OFF -DENABLE_STATIC=ON -DENABLE_APPS=OFF -DENABLE_TESTS=OFF -DCMAKE_BUILD_TYPE=Release ../.. && make -j8) || break; done
+```
+
+```bash
+cd ~/devs/agentnet-v2/swift-inbox && git status --porcelain && git log --oneline -1 && NATIVE_BUILD=~/devs/agentnet-v2/native-seen/build SWIFT_SDK=~/devs/agentnet-v2/swift-inbox ~/devs/agentnet-v2/native-seen/tools/stage-ios-libs.sh && git status --porcelain
+```
+
+(The last `git status` must print nothing: the staged `carrier.h` is the same
+as 3cc7d14's; the libraries are git-ignored.)
+
+```bash
+cd ~/devs/agentnet-v2/swift-inbox && OUT=~/devs/agentnet-v2/xcf-seen && rm -rf $OUT && xcodebuild -project ElastosCarrierSDK.xcodeproj -target ElastosCarrierSDK -configuration Release -sdk iphoneos ARCHS=arm64 ONLY_ACTIVE_ARCH=NO BUILD_LIBRARY_FOR_DISTRIBUTION=YES SKIP_INSTALL=NO IPHONEOS_DEPLOYMENT_TARGET=15.0 CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" CONFIGURATION_BUILD_DIR=$OUT/iphoneos build && xcodebuild -project ElastosCarrierSDK.xcodeproj -target ElastosCarrierSDK -configuration Release -sdk iphonesimulator ARCHS="arm64 x86_64" VALID_ARCHS="arm64 x86_64" EXCLUDED_ARCHS="" ONLY_ACTIVE_ARCH=NO BUILD_LIBRARY_FOR_DISTRIBUTION=YES SKIP_INSTALL=NO IPHONEOS_DEPLOYMENT_TARGET=15.0 CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" CONFIGURATION_BUILD_DIR=$OUT/iphonesimulator build && xcodebuild -create-xcframework -framework $OUT/iphoneos/ElastosCarrierSDK.framework -framework $OUT/iphonesimulator/ElastosCarrierSDK.framework -output $OUT/ElastosCarrierSDK.xcframework
+```
+
+Check that the core is in it, then record the sha256s in
+`$OUT/PROVENANCE.md` the way `xcf-inbox/PROVENANCE.md` does:
+
+```bash
+OUT=~/devs/agentnet-v2/xcf-seen && for f in $OUT/ElastosCarrierSDK.xcframework/*/ElastosCarrierSDK.framework/ElastosCarrierSDK; do echo "$f"; strings "$f" | grep -c 'express_seen_%s_%u.dat'; strings "$f" | grep -c 'never answered'; shasum -a 256 "$f"; done
+```
+
+Both counts must be at least 1 for each slice (the seen list, and c98f8b5's inbox).
+The app (now `~/devs/beagleios`, `Packages/CarrierSDK/ElastosCarrierSDK.xcframework`)
+takes it as in 2.4; no app code change. The Android line of the same change is
+commit 74dc385 on `fix/express-seen-list-pickup` (worktree
+`~/devs/agentnet-v2/native-seen-pickup`, base 4832a0f): section 3 with that
+worktree in place of `native`.
+
 ## 3. Android artifact (`org.elastos:carrier:6.0.5-beagle1`)
 
 Arm64 only, like `6.0.4-beagle4` (Play's 16 KB page-size gate; the other ABIs
